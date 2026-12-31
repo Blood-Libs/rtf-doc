@@ -1,0 +1,325 @@
+/// Property tests (`std.Tape`), streaming/owned parser equivalence tests, writer
+/// round-trip properties, and zero-trap fuzz tests for `rtf_doc`.
+namespace rtf_doc
+
+priv fn build_random_doc(mut t: std.Tape) -> RtfDocument fails { RtfError } {
+    let doc: RtfDocument = RtfDocument.default()
+    doc.header.charset = .Ansi
+    doc.header.ansicpg = .Some(1252u16)
+    doc.header.deff = 0u16
+
+    let nfonts: u64 = t.uint_span(1u64, 4u64)
+    let fi: u64 = 0u64
+    while fi < nfonts {
+        let fam: FontFamily = match t.pick(4u64) {
+            0u64 => .Roman,
+            1u64 => .Swiss,
+            2u64 => .Modern,
+            _ => .Nil,
+        }
+        let fname: str = match fi {
+            0u64 => "Helvetica",
+            1u64 => "Times New Roman",
+            2u64 => "Courier New",
+            _ => "Georgia",
+        }
+        doc.header.font_table.push(FontEntry {
+            id: fi.to_u16(),
+            family: fam,
+            charset: 0u8,
+            name: move fname,
+        })
+        fi += 1u64
+    }
+
+    doc.header.color_table.push(Color.auto())
+    let ncolors: u64 = t.uint_span(1u64, 4u64)
+    let ci: u64 = 0u64
+    while ci < ncolors {
+        let r: u8 = t.uint_span(0u64, 255u64).to_u8()
+        let g: u8 = t.uint_span(0u64, 255u64).to_u8()
+        let b: u8 = t.uint_span(0u64, 255u64).to_u8()
+        doc.header.color_table.push(Color.rgb(r, g, b))
+        ci += 1u64
+    }
+
+    let nblocks: u64 = t.uint_span(1u64, 6u64)
+    let bi: u64 = 0u64
+    while bi < nblocks {
+        let p: Painter = Painter.default()
+        p.font_ref = t.uint_span(0u64, nfonts - 1u64).to_u16()
+        p.font_size = (16u64 + t.pick(8u64) * 4u64).to_u16()
+        p.color_ref = t.uint_span(0u64, ncolors).to_u16()
+        p.bold = t.bool()
+        p.italic = t.bool()
+        p.underline = t.bool()
+        p.strike = t.bool()
+
+        let para: Paragraph = Paragraph.default()
+        para.alignment = match t.pick(4u64) {
+            0u64 => .Left,
+            1u64 => .Right,
+            2u64 => .Center,
+            _ => .Justify,
+        }
+        para.spacing.before = (t.pick(4u64) * 60u64).to_i32()
+        para.spacing.after = (t.pick(4u64) * 60u64).to_i32()
+
+        let txt: std.bytes.Bytes = std.bytes.Bytes.new()
+        let slen: u64 = t.uint_span(1u64, 18u64)
+        let si: u64 = 0u64
+        while si < slen {
+            match t.pick(12u64) {
+                0u64 => txt.push_byte(92u8),  // '\'
+                1u64 => txt.push_byte(123u8), // '{'
+                2u64 => txt.push_byte(125u8), // '}'
+                3u64 => txt.push_byte(9u8),   // '\t'
+                4u64 => txt.push_byte(10u8),  // '\n'
+                5u64 => txt.push_byte(32u8),  // ' '
+                6u64 => push_utf8_scalar(mut txt, 0x00E9u32), // é
+                7u64 => push_utf8_scalar(mut txt, 0x20ACu32), // €
+                8u64 => push_utf8_scalar(mut txt, 0x1F680u32), // 🚀
+                _ => txt.push_byte((97u64 + t.pick(26u64)).to_u8()),
+            }
+            si += 1u64
+        }
+        let s: str = bytes_to_str(txt.view_of(), 0u64)?
+
+        // Append coalescing identical adjacent styles so `doc.body` is canonical
+        let cur_n: u64 = doc.body.len()
+        let merged_done: bool = false
+        if cur_n > 0u64 {
+            let .Some(prev) = doc.body.get_view(cur_n - 1u64) else { break }
+            if prev.painter == p && prev.paragraph == para {
+                let m: str = prev.text.clone()
+                m.push(s)
+                let _ = std.Vec.replace(mut doc.body, cur_n - 1u64, StyleBlock {
+                    painter: p,
+                    paragraph: para,
+                    text: move m,
+                }) catch {
+                    std.NotFound { .. } => StyleBlock { painter: p, paragraph: para, text: "" },
+                }
+                merged_done = true
+            }
+        }
+        if !merged_done {
+            doc.body.push(StyleBlock { painter: p, paragraph: para, text: move s })
+        }
+        bi += 1u64
+    }
+    doc
+}
+
+test "property_writer_parser_round_trip_and_plain_text_parity" {
+    let seed: u64 = 1u64
+    while seed <= 25u64 {
+        let t: std.Tape = std.tape.fresh(seed * 7919u64)
+        let doc: RtfDocument = build_random_doc(mut t)?
+        let rtf: str = to_rtf(doc)?
+        let parsed: RtfDocument = parse(rtf)?
+
+        assert parsed.header == doc.header
+        assert parsed.body == doc.body
+
+        // 1-pass plain text extractor must equal parsed.to_plain_text()
+        let plain1: str = parsed.to_plain_text()
+        let plain2: str = extract_plain_text(rtf)?
+        assert plain1 == plain2
+
+        // Zero-alloc RtfDocStream must produce identical plain text & table counts
+        let raw: [u8] = rtf
+        let stream: RtfDocStream = RtfDocStream.new(raw)
+        let stream_txt: std.bytes.Bytes = std.bytes.Bytes.new()
+        let s_fonts: u64 = 0u64
+        let s_colors: u64 = 0u64
+        loop {
+            let .Some(ev) = stream.next(raw)? else { break }
+            match ev {
+                .Font { .. } => { s_fonts += 1u64 },
+                .Color { .. } => { s_colors += 1u64 },
+                .TextSpan { span } => stream_txt.push_bytes(span.slice(raw)),
+                .TextChar { ch } => push_utf8_char(mut stream_txt, ch),
+                _ => {},
+            }
+        }
+        assert s_fonts == doc.header.font_table.len()
+        assert s_colors == doc.header.color_table.len()
+        assert bytes_to_str(stream_txt.view_of(), 0u64)? == plain1
+
+        seed += 1u64
+    }
+}
+
+test "property_codepage_decode_always_produces_valid_utf8" {
+    let cps: [CodePage; 7] = [
+        .Windows1252, .Windows1250, .Windows1251,
+        .Cp437, .Cp850, .MacRoman, .Latin1,
+    ]
+    let ci: u64 = 0u64
+    while ci < 7u64 {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let b: u64 = 0u64
+        while b < 256u64 {
+            let sc: u32 = decode_codepage_byte(cps[ci], b.to_u8())
+            push_utf8_scalar(mut out, sc)
+            b += 1u64
+        }
+        let s: str = out.to_str()?
+        assert s.len() >= 256u64
+        ci += 1u64
+    }
+}
+
+test "fuzz_zero_traps_on_arbitrary_and_adversarial_inputs" {
+    let alphabet: [u8; 20] = [
+        123u8, 125u8, 92u8, 42u8, 39u8, 126u8, 95u8, 45u8, 59u8, 32u8,
+        10u8, 13u8, 98u8, 102u8, 117u8, 48u8, 49u8, 97u8, 101u8, 0xFFu8,
+    ]
+    let total_runs: u64 = 0u64
+    let seed: u64 = 1u64
+    while seed <= 60u64 {
+        let t: std.Tape = std.tape.fresh(seed * 104729u64)
+        let n: u64 = t.uint_span(0u64, 96u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        if t.bool() {
+            buf.push_str(r"{\rtf1\ansi")
+        }
+        let i: u64 = 0u64
+        while i < n {
+            if t.pick(5u64) == 0u64 {
+                buf.push_byte(t.uint_span(0u64, 255u64).to_u8())
+            } else {
+                buf.push_byte(alphabet[t.pick(20u64)])
+            }
+            i += 1u64
+        }
+        if t.bool() {
+            buf.push_byte(125u8)
+        }
+        let raw: [u8] = buf.view_of()
+
+        // Lexer must never trap and must terminate in linear steps
+        let it: RtfTokenIter = RtfTokenIter.new(raw)
+        let steps: u64 = 0u64
+        loop {
+            match try it.next(raw) {
+                .Ok(opt) => match opt {
+                    .Some(_) => { steps += 1u64 },
+                    .None => break,
+                },
+                .Err(_) => break,
+            }
+        }
+        assert steps <= raw.len() + 4u64
+
+        // Owned parser must never trap (returns Ok or structured RtfError)
+        let parsed_ok_or_err: bool = match try parse_bytes(raw) {
+            .Ok(_) => true,
+            .Err(_) => true,
+        }
+        assert parsed_ok_or_err
+
+        // 1-pass plain text extractor must never trap
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let plain_ok_or_err: bool = match try extract_plain_text_into(raw, mut out) {
+            .Ok(_) => true,
+            .Err(_) => true,
+        }
+        assert plain_ok_or_err
+
+        // Zero-alloc RtfDocStream must never trap
+        let st: RtfDocStream = RtfDocStream.new(raw)
+        let stream_steps: u64 = 0u64
+        loop {
+            match try st.next(raw) {
+                .Ok(opt) => match opt {
+                    .Some(_) => { stream_steps += 1u64 },
+                    .None => break,
+                },
+                .Err(_) => break,
+            }
+        }
+        assert stream_steps <= raw.len() + 8u64
+
+        total_runs += 1u64
+        seed += 1u64
+    }
+    assert total_runs == 60u64
+}
+
+test "extra_nested_groups_at_exact_max_depth_64_succeeds" {
+    // Exactly 64 nested '{' groups (root + 63 nested) is within MAX_GROUP_DEPTH = 64!
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 64u64 {
+        buf.push_byte(123u8)
+        i += 1u64
+    }
+    buf.push_str("ok")
+    i = 0u64
+    while i < 64u64 {
+        buf.push_byte(125u8)
+        i += 1u64
+    }
+    let doc: RtfDocument = parse_bytes(buf.view_of())?
+    assert doc.to_plain_text() == "ok"
+}
+
+test "extra_bin_skip_in_body_and_empty_groups" {
+    let rtf: str = r"{\rtf1\ansi{}A\bin4 WXYZB{}C}"
+    let doc: RtfDocument = parse(rtf)?
+    assert doc.to_plain_text() == "ABC"
+    assert extract_plain_text(rtf)? == "ABC"
+}
+
+test "extra_stream_font_and_color_table_exact_values" {
+    let rtf: str = r"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\froman\fcharset0 Times;}{\f1\fswiss\fcharset0 Arial;}{\f2\fmodern\fcharset0 Courier;}}{\colortbl;\red10\green20\blue30;\red40\green50\blue60;}\pard\f1\fs24\cf2 Streamed}"
+    let raw: [u8] = rtf
+    let st: RtfDocStream = RtfDocStream.new(raw)
+    let font_count: u64 = 0u64
+    let color_count: u64 = 0u64
+    let saw_auto: bool = false
+    let saw_text: bool = false
+    loop {
+        let .Some(ev) = st.next(raw)? else { break }
+        match ev {
+            .Font { id, family, name, .. } => {
+                if id == 0u16 {
+                    assert family == .Roman && bytes_eq_str(name.slice(raw), "Times")
+                } else if id == 1u16 {
+                    assert family == .Swiss && bytes_eq_str(name.slice(raw), "Arial")
+                } else if id == 2u16 {
+                    assert family == .Modern && bytes_eq_str(name.slice(raw), "Courier")
+                } else {
+                    assert false
+                }
+                font_count += 1u64
+            },
+            .Color { id, color } => {
+                if id == 0u16 {
+                    assert color.is_auto
+                    saw_auto = true
+                } else if id == 1u16 {
+                    assert color == Color.rgb(10u8, 20u8, 30u8)
+                } else if id == 2u16 {
+                    assert color == Color.rgb(40u8, 50u8, 60u8)
+                } else {
+                    assert false
+                }
+                color_count += 1u64
+            },
+            .TextSpan { span } => {
+                assert bytes_eq_str(span.slice(raw), "Streamed")
+                assert st.current_painter().font_ref == 1u16
+                assert st.current_painter().font_size == 24u16
+                assert st.current_painter().color_ref == 2u16
+                saw_text = true
+            },
+            _ => {},
+        }
+    }
+    assert font_count == 3u64
+    assert color_count == 3u64
+    assert saw_auto && saw_text
+}

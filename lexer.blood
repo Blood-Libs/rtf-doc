@@ -1,0 +1,743 @@
+/// Zero-allocation SIMD-accelerated streaming lexer (`RtfTokenIter`) for
+/// Microsoft Rich Text Format (RTF 1.9.1).
+/// Proven `@budget(max_heap_allocs: 0)` over borrowed `[u8]`.
+namespace rtf_doc
+
+// Exact 3-bit nibble stop tables for RTF plain-text delimiters:
+//   '\n' (0x0A: hi=0, lo=10) -> bit 4
+//   '\r' (0x0D: hi=0, lo=13) -> bit 4
+//   '\\' (0x5C: hi=5, lo=12) -> bit 1
+//   '{'  (0x7B: hi=7, lo=11) -> bit 2
+//   '}'  (0x7D: hi=7, lo=13) -> bit 2
+// Zero false positives across all 256 byte values.
+priv const RTF_STOP_LO: [u8; 16] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 4u8, 2u8, 1u8, 6u8, 0u8, 0u8,
+]
+
+priv const RTF_STOP_HI: [u8; 16] = [
+    4u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 2u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// Pre-classified RTF 1.9.1 control word kind for zero-allocation O(1) parser dispatch.
+@derive(Copy, Eq, Show)
+pub enum ControlKind {
+    // Document & character set
+    Rtf,
+    Ansi,
+    Mac,
+    Pc,
+    Pca,
+    AnsiCpg,
+    Deff,
+    // Unicode & binary
+    Unicode,
+    UnicodeSkip,
+    Bin,
+    // Header destinations
+    FontTable,
+    ColorTable,
+    StyleSheet,
+    Info,
+    // Font & color table fields
+    FontCharset,
+    FontRef,
+    FontSize,
+    ColorRef,
+    ColorBg,
+    Highlight,
+    ColorRed,
+    ColorGreen,
+    ColorBlue,
+    FontNil,
+    FontRoman,
+    FontSwiss,
+    FontModern,
+    FontScript,
+    FontDecor,
+    FontTech,
+    FontBidi,
+    // Character formatting
+    Bold,
+    Italic,
+    Underline,
+    UnderlineNone,
+    Strike,
+    Superscript,
+    Subscript,
+    NoSuperSub,
+    Smallcaps,
+    Plain,
+    // Paragraph & section formatting
+    Pard,
+    Sectd,
+    Par,
+    Line,
+    Tab,
+    ParStyle,
+    CharStyle,
+    ParDefTab,
+    AlignLeft,
+    AlignRight,
+    AlignCenter,
+    AlignJustify,
+    SpaceBefore,
+    SpaceAfter,
+    SpaceBetweenLine,
+    SpaceLineMul,
+    IndentLeft,
+    IndentRight,
+    IndentFirst,
+    // Special typography characters
+    Emdash,
+    Endash,
+    Bullet,
+    Lquote,
+    Rquote,
+    Ldblquote,
+    Rdblquote,
+    // Document info fields
+    Title,
+    Author,
+    Subject,
+    Keywords,
+    Operator,
+    Creatim,
+    Revtim,
+    Yr,
+    Mo,
+    Dy,
+    Hr,
+    Min,
+    // Known ignorable / non-body destinations
+    Pict,
+    Object,
+    Header,
+    HeaderL,
+    HeaderR,
+    HeaderF,
+    Footer,
+    FooterL,
+    FooterR,
+    FooterF,
+    Footnote,
+    ListTable,
+    ListOverrideTable,
+    RsidTbl,
+    RevTbl,
+    Generator,
+    ThemeData,
+    ColorSchemeMapping,
+    LatentStyles,
+    FileTbl,
+    // Unrecognized control word
+    Unknown,
+}
+
+/// True iff `kind` is a known non-body destination that should be skipped as a group.
+@inline
+pub fn is_known_ignorable_destination(kind: ControlKind) -> bool {
+    match kind {
+        .Pict
+        | .Object
+        | .Header
+        | .HeaderL
+        | .HeaderR
+        | .HeaderF
+        | .Footer
+        | .FooterL
+        | .FooterR
+        | .FooterF
+        | .Footnote
+        | .ListTable
+        | .ListOverrideTable
+        | .RsidTbl
+        | .RevTbl
+        | .Generator
+        | .ThemeData
+        | .ColorSchemeMapping
+        | .LatentStyles
+        | .FileTbl => true,
+        _ => false,
+    }
+}
+
+/// Map a font-family control word kind (`\fnil`..`\fbidi`) to `FontFamily`.
+@inline
+pub fn control_kind_to_font_family(kind: ControlKind) -> Option<FontFamily> {
+    match kind {
+        .FontNil => .Some(.Nil),
+        .FontRoman => .Some(.Roman),
+        .FontSwiss => .Some(.Swiss),
+        .FontModern => .Some(.Modern),
+        .FontScript => .Some(.Script),
+        .FontDecor => .Some(.Decor),
+        .FontTech => .Some(.Tech),
+        .FontBidi => .Some(.Bidi),
+        _ => .None,
+    }
+}
+
+/// Classify a raw ASCII control word name (without leading `\`) in O(1) by length + first byte.
+pub fn classify_control_word(name: [u8]) -> ControlKind {
+    let n: u64 = name.len()
+    if n == 0u64 {
+        return .Unknown
+    }
+    let c0: u8 = name[0u64]
+    if n == 1u64 {
+        return match c0 {
+            98u8 => .Bold,      // b
+            102u8 => .FontRef,  // f
+            105u8 => .Italic,   // i
+            115u8 => .ParStyle, // s
+            117u8 => .Unicode,  // u
+            _ => .Unknown,
+        }
+    }
+    if n == 2u64 {
+        let c1: u8 = name[1u64]
+        return match c0 {
+            99u8 => match c1 {
+                98u8 => .ColorBg,    // cb
+                102u8 => .ColorRef,  // cf
+                115u8 => .CharStyle, // cs
+                _ => .Unknown,
+            },
+            100u8 => if c1 == 121u8 { .Dy } else { .Unknown }, // dy
+            102u8 => match c1 {
+                105u8 => .IndentFirst, // fi
+                115u8 => .FontSize,    // fs
+                _ => .Unknown,
+            },
+            104u8 => if c1 == 114u8 { .Hr } else { .Unknown },  // hr
+            108u8 => if c1 == 105u8 { .IndentLeft } else { .Unknown }, // li
+            109u8 => if c1 == 111u8 { .Mo } else { .Unknown },  // mo
+            112u8 => if c1 == 99u8 { .Pc } else { .Unknown },   // pc
+            113u8 => match c1 {
+                99u8 => .AlignCenter,  // qc
+                106u8 => .AlignJustify, // qj
+                108u8 => .AlignLeft,   // ql
+                114u8 => .AlignRight,  // qr
+                _ => .Unknown,
+            },
+            114u8 => if c1 == 105u8 { .IndentRight } else { .Unknown }, // ri
+            115u8 => match c1 {
+                97u8 => .SpaceAfter,       // sa
+                98u8 => .SpaceBefore,      // sb
+                108u8 => .SpaceBetweenLine, // sl
+                _ => .Unknown,
+            },
+            117u8 => match c1 {
+                99u8 => .UnicodeSkip, // uc
+                108u8 => .Underline,  // ul
+                _ => .Unknown,
+            },
+            121u8 => if c1 == 114u8 { .Yr } else { .Unknown }, // yr
+            _ => .Unknown,
+        }
+    }
+    if n == 3u64 {
+        return match c0 {
+            98u8 => if bytes_eq_str(name, "bin") { .Bin } else { .Unknown },
+            109u8 => if bytes_eq_str(name, "mac") {
+                .Mac
+            } else if bytes_eq_str(name, "min") {
+                .Min
+            } else {
+                .Unknown
+            },
+            112u8 => if bytes_eq_str(name, "par") {
+                .Par
+            } else if bytes_eq_str(name, "pca") {
+                .Pca
+            } else {
+                .Unknown
+            },
+            114u8 => if bytes_eq_str(name, "rtf") {
+                .Rtf
+            } else if bytes_eq_str(name, "red") {
+                .ColorRed
+            } else {
+                .Unknown
+            },
+            115u8 => if bytes_eq_str(name, "sub") { .Subscript } else { .Unknown },
+            116u8 => if bytes_eq_str(name, "tab") { .Tab } else { .Unknown },
+            _ => .Unknown,
+        }
+    }
+    if n == 4u64 {
+        return match c0 {
+            97u8 => if bytes_eq_str(name, "ansi") { .Ansi } else { .Unknown },
+            98u8 => if bytes_eq_str(name, "blue") { .ColorBlue } else { .Unknown },
+            100u8 => if bytes_eq_str(name, "deff") { .Deff } else { .Unknown },
+            102u8 => if bytes_eq_str(name, "fnil") { .FontNil } else { .Unknown },
+            105u8 => if bytes_eq_str(name, "info") { .Info } else { .Unknown },
+            108u8 => if bytes_eq_str(name, "line") { .Line } else { .Unknown },
+            112u8 => if bytes_eq_str(name, "pard") {
+                .Pard
+            } else if bytes_eq_str(name, "pict") {
+                .Pict
+            } else {
+                .Unknown
+            },
+            _ => .Unknown,
+        }
+    }
+    if n == 5u64 {
+        return match c0 {
+            102u8 => if bytes_eq_str(name, "ftech") {
+                .FontTech
+            } else if bytes_eq_str(name, "fbidi") {
+                .FontBidi
+            } else {
+                .Unknown
+            },
+            103u8 => if bytes_eq_str(name, "green") { .ColorGreen } else { .Unknown },
+            112u8 => if bytes_eq_str(name, "plain") { .Plain } else { .Unknown },
+            115u8 => if bytes_eq_str(name, "super") {
+                .Superscript
+            } else if bytes_eq_str(name, "scaps") {
+                .Smallcaps
+            } else if bytes_eq_str(name, "sectd") {
+                .Sectd
+            } else if bytes_eq_str(name, "slmul") {
+                .SpaceLineMul
+            } else {
+                .Unknown
+            },
+            116u8 => if bytes_eq_str(name, "title") { .Title } else { .Unknown },
+            _ => .Unknown,
+        }
+    }
+    if n == 6u64 {
+        return match c0 {
+            97u8 => if bytes_eq_str(name, "author") { .Author } else { .Unknown },
+            98u8 => if bytes_eq_str(name, "bullet") { .Bullet } else { .Unknown },
+            101u8 => if bytes_eq_str(name, "emdash") {
+                .Emdash
+            } else if bytes_eq_str(name, "endash") {
+                .Endash
+            } else {
+                .Unknown
+            },
+            102u8 => if bytes_eq_str(name, "froman") {
+                .FontRoman
+            } else if bytes_eq_str(name, "fswiss") {
+                .FontSwiss
+            } else if bytes_eq_str(name, "fdecor") {
+                .FontDecor
+            } else if bytes_eq_str(name, "footer") {
+                .Footer
+            } else {
+                .Unknown
+            },
+            104u8 => if bytes_eq_str(name, "header") { .Header } else { .Unknown },
+            108u8 => if bytes_eq_str(name, "lquote") { .Lquote } else { .Unknown },
+            111u8 => if bytes_eq_str(name, "object") { .Object } else { .Unknown },
+            114u8 => if bytes_eq_str(name, "rquote") {
+                .Rquote
+            } else if bytes_eq_str(name, "revtim") {
+                .Revtim
+            } else if bytes_eq_str(name, "revtbl") {
+                .RevTbl
+            } else {
+                .Unknown
+            },
+            115u8 => if bytes_eq_str(name, "strike") {
+                .Strike
+            } else if bytes_eq_str(name, "slmult") {
+                .SpaceLineMul
+            } else {
+                .Unknown
+            },
+            117u8 => if bytes_eq_str(name, "ulnone") { .UnderlineNone } else { .Unknown },
+            _ => .Unknown,
+        }
+    }
+    if n == 7u64 {
+        return match c0 {
+            97u8 => if bytes_eq_str(name, "ansicpg") { .AnsiCpg } else { .Unknown },
+            99u8 => if bytes_eq_str(name, "creatim") { .Creatim } else { .Unknown },
+            102u8 => if bytes_eq_str(name, "fonttbl") {
+                .FontTable
+            } else if bytes_eq_str(name, "fmodern") {
+                .FontModern
+            } else if bytes_eq_str(name, "fscript") {
+                .FontScript
+            } else if bytes_eq_str(name, "filetbl") {
+                .FileTbl
+            } else if bytes_eq_str(name, "footerl") {
+                .FooterL
+            } else if bytes_eq_str(name, "footerr") {
+                .FooterR
+            } else if bytes_eq_str(name, "footerf") {
+                .FooterF
+            } else {
+                .Unknown
+            },
+            104u8 => if bytes_eq_str(name, "headerl") {
+                .HeaderL
+            } else if bytes_eq_str(name, "headerr") {
+                .HeaderR
+            } else if bytes_eq_str(name, "headerf") {
+                .HeaderF
+            } else {
+                .Unknown
+            },
+            114u8 => if bytes_eq_str(name, "rsidtbl") { .RsidTbl } else { .Unknown },
+            115u8 => if bytes_eq_str(name, "subject") { .Subject } else { .Unknown },
+            _ => .Unknown,
+        }
+    }
+    if n == 8u64 {
+        return match c0 {
+            99u8 => if bytes_eq_str(name, "colortbl") { .ColorTable } else { .Unknown },
+            102u8 => if bytes_eq_str(name, "fcharset") {
+                .FontCharset
+            } else if bytes_eq_str(name, "footnote") {
+                .Footnote
+            } else {
+                .Unknown
+            },
+            107u8 => if bytes_eq_str(name, "keywords") { .Keywords } else { .Unknown },
+            111u8 => if bytes_eq_str(name, "operator") { .Operator } else { .Unknown },
+            _ => .Unknown,
+        }
+    }
+    if n == 9u64 {
+        return match c0 {
+            103u8 => if bytes_eq_str(name, "generator") { .Generator } else { .Unknown },
+            104u8 => if bytes_eq_str(name, "highlight") { .Highlight } else { .Unknown },
+            108u8 => if bytes_eq_str(name, "ldblquote") {
+                .Ldblquote
+            } else if bytes_eq_str(name, "listtable") {
+                .ListTable
+            } else {
+                .Unknown
+            },
+            112u8 => if bytes_eq_str(name, "pardeftab") { .ParDefTab } else { .Unknown },
+            114u8 => if bytes_eq_str(name, "rdblquote") { .Rdblquote } else { .Unknown },
+            116u8 => if bytes_eq_str(name, "themedata") { .ThemeData } else { .Unknown },
+            _ => .Unknown,
+        }
+    }
+    if n == 10u64 {
+        return match c0 {
+            110u8 => if bytes_eq_str(name, "nosupersub") { .NoSuperSub } else { .Unknown },
+            115u8 => if bytes_eq_str(name, "stylesheet") { .StyleSheet } else { .Unknown },
+            _ => .Unknown,
+        }
+    }
+    if n == 12u64 && c0 == 108u8 && bytes_eq_str(name, "latentstyles") {
+        return .LatentStyles
+    }
+    if n == 17u64 && c0 == 108u8 && bytes_eq_str(name, "listoverridetable") {
+        return .ListOverrideTable
+    }
+    if n == 18u64 && c0 == 99u8 && bytes_eq_str(name, "colorschememapping") {
+        return .ColorSchemeMapping
+    }
+    .Unknown
+}
+
+/// Zero-copy RTF lexical token emitted by `RtfTokenIter`.
+@derive(Copy, Eq, Show)
+pub enum RtfToken {
+    /// Opening group delimiter `{`.
+    OpeningBracket { offset: u64 },
+    /// Closing group delimiter `}`.
+    ClosingBracket { offset: u64 },
+    /// Ignorable destination marker `\*`.
+    IgnorableDestination { offset: u64 },
+    /// Escaped line break `\\\n`, `\\\r`, or `\\\r\n` (treated as `\par`).
+    CRLF { offset: u64 },
+    /// Control word `\alpha+[[-]?digits]` (trailing single space delimiter consumed).
+    ControlWord { name: Span, kind: ControlKind, has_param: bool, param: i32, offset: u64 },
+    /// Escaped hex byte `\'hh`.
+    HexByte { byte: u8, offset: u64 },
+    /// Escaped literal character `\\`, `\{`, or `\}`.
+    EscapedChar { byte: u8, offset: u64 },
+    /// Non-breaking space `\~` (U+00A0).
+    NonBreakingSpace { offset: u64 },
+    /// Non-breaking hyphen `\_` (U+2011).
+    NonBreakingHyphen { offset: u64 },
+    /// Optional / soft hyphen `\-` (U+00AD).
+    OptionalHyphen { offset: u64 },
+    /// Other non-alphabetic control symbol `\<sym>`.
+    ControlSymbol { byte: u8, offset: u64 },
+    /// Contiguous plain-text slice (never contains `{`, `}`, `\`, `\r`, `\n`).
+    PlainText { span: Span },
+}
+
+/// Zero-allocation streaming RTF lexer (`@derive(Copy)`, 16 bytes).
+/// Scans directly over borrowed `[u8]` with SIMD plain-text delimiter scanning
+/// and proven `@budget(max_heap_allocs: 0)`.
+@derive(Copy, Eq, Show)
+pub struct RtfTokenIter {
+    priv pos: u64,
+    priv end: u64,
+}
+
+/// Create an `RtfTokenIter` over the entire input slice `data`.
+@inline(always)
+pub fn RtfTokenIter.new(data: [u8]) -> RtfTokenIter {
+    RtfTokenIter { pos: 0u64, end: data.len() }
+}
+
+/// Create an `RtfTokenIter` over the half-open byte range `[start, end)`.
+@inline(always)
+pub fn RtfTokenIter.from_range(start: u64, end: u64) -> RtfTokenIter {
+    let e: u64 = if end >= start { end } else { start }
+    RtfTokenIter { pos: start, end: e }
+}
+
+/// Create an `RtfTokenIter` with leading and trailing ASCII whitespace trimmed.
+pub fn RtfTokenIter.new_trimmed(data: [u8]) -> RtfTokenIter {
+    let a: u64 = 0u64
+    let b: u64 = data.len()
+    while a < b && is_ascii_ws(data[a]) {
+        a += 1u64
+    }
+    while b > a && is_ascii_ws(data[b - 1u64]) {
+        b -= 1u64
+    }
+    RtfTokenIter { pos: a, end: b }
+}
+
+/// Current byte cursor offset within the source buffer.
+@inline(always)
+pub fn RtfTokenIter.position(it: RtfTokenIter) -> u64 {
+    it.pos
+}
+
+/// Exclusive end byte offset of the source window.
+@inline(always)
+pub fn RtfTokenIter.end_offset(it: RtfTokenIter) -> u64 {
+    it.end
+}
+
+/// True iff the cursor has reached the end of its input window.
+@inline(always)
+pub fn RtfTokenIter.is_done(it: RtfTokenIter) -> bool {
+    it.pos >= it.end
+}
+
+/// Skip `count` raw binary bytes (used for `\binN` control words).
+@inline
+pub fn RtfTokenIter.skip_binary(mut it: RtfTokenIter, count: u64) {
+    let rem: u64 = if it.end >= it.pos { it.end - it.pos } else { 0u64 }
+    if count >= rem {
+        it.pos = it.end
+    } else {
+        it.pos += count
+    }
+}
+
+@inline(always)
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+}
+
+@inline(always)
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline(always)
+priv fn hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 55u8
+    } else {
+        255u8
+    }
+}
+
+/// Advance the lexer and return the next `RtfToken`, or `.None` at EOF.
+/// Unescaped `\r` and `\n` outside control escapes are skipped per RTF 1.9.1.
+pub fn RtfTokenIter.next(mut it: RtfTokenIter, data: [u8]) -> Option<RtfToken> fails { RtfError } {
+    let lim: u64 = if it.end <= data.len() { it.end } else { data.len() }
+    let p: u64 = it.pos
+
+    // Skip raw unescaped CR/LF (ignored anywhere in plain RTF text per RTF 1.9.1).
+    while p < lim && (data[p] == 10u8 || data[p] == 13u8) {
+        p += 1u64
+    }
+    if p >= lim {
+        it.pos = lim
+        return .None
+    }
+
+    let b: u8 = data[p]
+    if b == 123u8 {
+        it.pos = p + 1u64
+        return .Some(.OpeningBracket { offset: p })
+    }
+    if b == 125u8 {
+        it.pos = p + 1u64
+        return .Some(.ClosingBracket { offset: p })
+    }
+    if b == 92u8 {
+        let start: u64 = p
+        if p + 1u64 >= lim {
+            it.pos = lim
+            fail RtfError.InvalidControlWord { offset: start }
+        }
+        let b1: u8 = data[p + 1u64]
+        if is_ascii_alpha(b1) {
+            let name_start: u64 = p + 1u64
+            let q: u64 = name_start + 1u64
+            while q < lim && is_ascii_alpha(data[q]) {
+                q += 1u64
+            }
+            let name_end: u64 = q
+            let has_param: bool = false
+            let param: i32 = 0i32
+
+            if q < lim && (is_ascii_digit(data[q]) || (data[q] == 45u8 && q + 1u64 < lim && is_ascii_digit(data[q + 1u64]))) {
+                has_param = true
+                let neg: bool = data[q] == 45u8
+                if neg {
+                    q += 1u64
+                }
+                let acc: i64 = 0i64
+                let max_mag: i64 = if neg { 2147483648i64 } else { 2147483647i64 }
+                while q < lim && is_ascii_digit(data[q]) {
+                    let d: i64 = (data[q] - 48u8).to_i64()
+                    acc = acc * 10i64 + d
+                    if acc > max_mag {
+                        it.pos = q
+                        fail RtfError.InvalidParameter { offset: start }
+                    }
+                    q += 1u64
+                }
+                param = if neg { (-acc).to_i32() } else { acc.to_i32() }
+            }
+
+            // Consume exactly one optional delimiting space (' ').
+            if q < lim && data[q] == 32u8 {
+                q += 1u64
+            }
+            it.pos = q
+            let kind: ControlKind = classify_control_word(data[name_start..name_end])
+            return .Some(.ControlWord {
+                name: Span.new(name_start, name_end),
+                kind: kind,
+                has_param: has_param,
+                param: param,
+                offset: start,
+            })
+        }
+
+        if b1 == 92u8 || b1 == 123u8 || b1 == 125u8 {
+            it.pos = p + 2u64
+            return .Some(.EscapedChar { byte: b1, offset: start })
+        }
+        if b1 == 42u8 {
+            it.pos = p + 2u64
+            return .Some(.IgnorableDestination { offset: start })
+        }
+        if b1 == 39u8 {
+            if p + 4u64 > lim {
+                it.pos = lim
+                fail RtfError.InvalidHexEscape { offset: start }
+            }
+            let hi: u8 = hex_val(data[p + 2u64])
+            let lo: u8 = hex_val(data[p + 3u64])
+            if hi == 255u8 || lo == 255u8 {
+                it.pos = p + 2u64
+                fail RtfError.InvalidHexEscape { offset: start }
+            }
+            it.pos = p + 4u64
+            return .Some(.HexByte { byte: (hi << 4u8) | lo, offset: start })
+        }
+        if b1 == 126u8 {
+            it.pos = p + 2u64
+            return .Some(.NonBreakingSpace { offset: start })
+        }
+        if b1 == 95u8 {
+            it.pos = p + 2u64
+            return .Some(.NonBreakingHyphen { offset: start })
+        }
+        if b1 == 45u8 {
+            it.pos = p + 2u64
+            return .Some(.OptionalHyphen { offset: start })
+        }
+        if b1 == 10u8 {
+            it.pos = p + 2u64
+            return .Some(.CRLF { offset: start })
+        }
+        if b1 == 13u8 {
+            let next_p: u64 = p + 2u64
+            if next_p < lim && data[next_p] == 10u8 {
+                next_p += 1u64
+            }
+            it.pos = next_p
+            return .Some(.CRLF { offset: start })
+        }
+        it.pos = p + 2u64
+        return .Some(.ControlSymbol { byte: b1, offset: start })
+    }
+
+    // Plain text slice: SIMD scan to the first '\', '{', '}', '\r', or '\n'.
+    let stop: u64 = std.bytes.find_stop_nibble(data, p, lim, RTF_STOP_LO, RTF_STOP_HI)
+    it.pos = stop
+    .Some(.PlainText { span: Span.new(p, stop) })
+}
+
+/// Fast SIMD skipping of an RTF group whose opening `{` was already consumed.
+/// Properly tracks nested `{ ... }`, escaped `\\`/`\{`/`\}`, and `\binN` binary runs,
+/// leaving the cursor immediately after the matching `}`.
+pub fn RtfTokenIter.skip_group(mut it: RtfTokenIter, data: [u8]) fails { RtfError } {
+    let lim: u64 = if it.end <= data.len() { it.end } else { data.len() }
+    let depth: u64 = 1u64
+    while depth > 0u64 {
+        if it.pos >= lim {
+            fail RtfError.UnbalancedGroups { offset: lim }
+        }
+        let p: u64 = std.bytes.find_byte3(data, it.pos, lim, 123u8, 125u8, 92u8)
+        if p >= lim {
+            it.pos = lim
+            fail RtfError.UnbalancedGroups { offset: lim }
+        }
+        let b: u8 = data[p]
+        if b == 123u8 {
+            depth += 1u64
+            it.pos = p + 1u64
+        } else if b == 125u8 {
+            depth -= 1u64
+            it.pos = p + 1u64
+        } else {
+            // Backslash: distinguish \\, \{, \}, and \binN from ordinary control words.
+            if p + 1u64 >= lim {
+                it.pos = lim
+                fail RtfError.InvalidControlWord { offset: p }
+            }
+            let b1: u8 = data[p + 1u64]
+            if b1 == 92u8 || b1 == 123u8 || b1 == 125u8 {
+                it.pos = p + 2u64
+            } else if b1 == 98u8 && p + 4u64 < lim && data[p + 2u64] == 105u8 && data[p + 3u64] == 110u8
+                && (is_ascii_digit(data[p + 4u64]) || data[p + 4u64] == 45u8) {
+                it.pos = p
+                let .Some(tok) = it.next(data)? else {
+                    fail RtfError.UnbalancedGroups { offset: lim }
+                }
+                match tok {
+                    .ControlWord { kind, has_param, param, .. } => {
+                        if kind == .Bin && has_param && param > 0i32 {
+                            it.skip_binary(param.to_u64())
+                        }
+                    },
+                    _ => {},
+                }
+            } else {
+                it.pos = p + 2u64
+            }
+        }
+    }
+}

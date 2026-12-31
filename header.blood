@@ -1,0 +1,693 @@
+/// RTF 1.9.1 header destination parsers: `\fonttbl`, `\colortbl`, `\stylesheet`, and `\info`.
+/// Includes both owned builders (for `RtfHeader`) and zero-allocation streaming helpers
+/// (for `RtfDocStream`).
+namespace rtf_doc
+
+// ---------------------------------------------------------------------------
+// Shared Text-Buffer Helper (for header strings with escapes)
+// ---------------------------------------------------------------------------
+
+priv fn push_escaped_token_text(
+    mut out: std.bytes.Bytes,
+    tok: RtfToken,
+    data: [u8],
+    cp: CodePage,
+    mut pending_high: u16,
+    mut skip_ansi: u16,
+    mut uc_skip: u16,
+) fails { RtfError } {
+    match tok {
+        .PlainText { span } => {
+            let raw: [u8] = span.slice(data)
+            let start: u64 = 0u64
+            let n: u64 = raw.len()
+            while start < n && skip_ansi > 0u16 {
+                start += 1u64
+                skip_ansi -= 1u16
+            }
+            if start < n {
+                if pending_high != 0u16 {
+                    push_utf8_scalar(mut out, 0xFFFDu32)
+                    pending_high = 0u16
+                }
+                out.push_bytes(raw[start..n])
+            }
+        },
+        .HexByte { byte, .. } => {
+            if skip_ansi > 0u16 {
+                skip_ansi -= 1u16
+            } else {
+                if pending_high != 0u16 {
+                    push_utf8_scalar(mut out, 0xFFFDu32)
+                    pending_high = 0u16
+                }
+                push_utf8_scalar(mut out, decode_codepage_byte(cp, byte))
+            }
+        },
+        .EscapedChar { byte, .. } => {
+            if skip_ansi > 0u16 {
+                skip_ansi -= 1u16
+            } else {
+                if pending_high != 0u16 {
+                    push_utf8_scalar(mut out, 0xFFFDu32)
+                    pending_high = 0u16
+                }
+                out.push_byte(byte)
+            }
+        },
+        .NonBreakingSpace { .. } => {
+            if pending_high != 0u16 {
+                push_utf8_scalar(mut out, 0xFFFDu32)
+                pending_high = 0u16
+            }
+            push_utf8_scalar(mut out, 0x00A0u32)
+        },
+        .NonBreakingHyphen { .. } => {
+            if pending_high != 0u16 {
+                push_utf8_scalar(mut out, 0xFFFDu32)
+                pending_high = 0u16
+            }
+            push_utf8_scalar(mut out, 0x2011u32)
+        },
+        .OptionalHyphen { .. } => {
+            if pending_high != 0u16 {
+                push_utf8_scalar(mut out, 0xFFFDu32)
+                pending_high = 0u16
+            }
+            push_utf8_scalar(mut out, 0x00ADu32)
+        },
+        .ControlWord { kind, has_param, param, offset, .. } => {
+            match kind {
+                .UnicodeSkip => {
+                    if has_param && param >= 0i32 && param <= 65535i32 {
+                        uc_skip = param.to_u16()
+                    }
+                },
+                .Unicode => {
+                    if has_param {
+                        let unit: u16 = decode_rtf_unicode_param(param, offset)?
+                        skip_ansi = uc_skip
+                        if std.utf16.is_high_surrogate(unit) {
+                            if pending_high != 0u16 {
+                                push_utf8_scalar(mut out, 0xFFFDu32)
+                            }
+                            pending_high = unit
+                        } else if std.utf16.is_low_surrogate(unit) {
+                            if pending_high != 0u16 {
+                                let sc: u32 = std.utf16.surrogate_scalar(pending_high, unit)
+                                push_utf8_scalar(mut out, sc)
+                                pending_high = 0u16
+                            } else {
+                                push_utf8_scalar(mut out, 0xFFFDu32)
+                            }
+                        } else {
+                            if pending_high != 0u16 {
+                                push_utf8_scalar(mut out, 0xFFFDu32)
+                                pending_high = 0u16
+                            }
+                            push_utf8_scalar(mut out, unit.to_u32())
+                        }
+                    }
+                },
+                .Emdash => push_utf8_scalar(mut out, 0x2014u32),
+                .Endash => push_utf8_scalar(mut out, 0x2013u32),
+                .Bullet => push_utf8_scalar(mut out, 0x2022u32),
+                .Lquote => push_utf8_scalar(mut out, 0x2018u32),
+                .Rquote => push_utf8_scalar(mut out, 0x2019u32),
+                .Ldblquote => push_utf8_scalar(mut out, 0x201Cu32),
+                .Rdblquote => push_utf8_scalar(mut out, 0x201Du32),
+                .Tab => out.push_byte(9u8),
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn upsert_font(mut table: Vec<FontEntry>, move entry: FontEntry) {
+    let i: u64 = 0u64
+    let n: u64 = table.len()
+    while i < n {
+        let .Some(existing) = table.get_view(i) else { break }
+        if existing.id == entry.id {
+            let _ = std.Vec.replace(mut table, i, move entry) catch {
+                std.NotFound { .. } => FontEntry { id: 0u16, family: .Nil, charset: 0u8, name: "" },
+            }
+            return
+        }
+        i += 1u64
+    }
+    table.push(move entry)
+}
+
+/// Parse the body of a `{\fonttbl ...}` group (after `{` and `\fonttbl` were consumed).
+/// Supports both flat (`\f0\fswiss Helvetica;\f1\froman Times;`) and grouped
+/// (`{\f0\fswiss Helvetica;}{\f1\froman Times;}`) syntax plus nested ignorable sub-groups
+/// such as `{\*\falt ...}` and `{\*\panose ...}`.
+pub fn parse_font_table(
+    mut lex: RtfTokenIter,
+    data: [u8],
+    cp: CodePage,
+    mut table: Vec<FontEntry>,
+) fails { RtfError } {
+    let rel_depth: u64 = 1u64
+    let has_font: bool = false
+    let cur_id: u16 = 0u16
+    let cur_family: FontFamily = .Nil
+    let cur_charset: u8 = 0u8
+    let name_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pending_high: u16 = 0u16
+    let skip_ansi: u16 = 0u16
+    let uc_skip: u16 = 1u16
+
+    while rel_depth > 0u64 {
+        let .Some(tok) = lex.next(data)? else {
+            fail RtfError.UnbalancedGroups { offset: lex.position() }
+        }
+        match tok {
+            .OpeningBracket { .. } => {
+                // Nested sub-group inside an already-open font entry (e.g. {\*\falt Arial} or {\*\panose ...})
+                if rel_depth >= 2u64 {
+                    lex.skip_group(data)?
+                } else {
+                    rel_depth += 1u64
+                }
+            },
+            .ClosingBracket { .. } => {
+                if has_font {
+                    if pending_high != 0u16 {
+                        push_utf8_scalar(mut name_buf, 0xFFFDu32)
+                        pending_high = 0u16
+                    }
+                    let raw: [u8] = name_buf.view_of()
+                    let end_n: u64 = raw.len()
+                    while end_n > 0u64 && raw[end_n - 1u64] == 59u8 {
+                        end_n -= 1u64
+                    }
+                    let fname: str = bytes_to_str(raw[0u64..end_n], 0u64)?
+                    upsert_font(mut table, FontEntry {
+                        id: cur_id,
+                        family: cur_family,
+                        charset: cur_charset,
+                        name: move fname,
+                    })
+                    has_font = false
+                    name_buf.clear()
+                    skip_ansi = 0u16
+                }
+                rel_depth -= 1u64
+            },
+            .IgnorableDestination { .. } => {
+                // {\*\...} at fonttbl level
+                lex.skip_group(data)?
+                rel_depth -= 1u64
+            },
+            .ControlWord { kind, has_param, param, offset, .. } => {
+                if kind == .FontRef {
+                    if has_font {
+                        if pending_high != 0u16 {
+                            push_utf8_scalar(mut name_buf, 0xFFFDu32)
+                            pending_high = 0u16
+                        }
+                        let raw: [u8] = name_buf.view_of()
+                        let end_n: u64 = raw.len()
+                        while end_n > 0u64 && raw[end_n - 1u64] == 59u8 {
+                            end_n -= 1u64
+                        }
+                        let fname: str = bytes_to_str(raw[0u64..end_n], 0u64)?
+                        upsert_font(mut table, FontEntry {
+                            id: cur_id,
+                            family: cur_family,
+                            charset: cur_charset,
+                            name: move fname,
+                        })
+                        name_buf.clear()
+                        skip_ansi = 0u16
+                    }
+                    if !has_param || param < 0i32 || param > 65535i32 {
+                        fail RtfError.InvalidFontId { offset: offset }
+                    }
+                    has_font = true
+                    cur_id = param.to_u16()
+                    cur_family = .Nil
+                    cur_charset = 0u8
+                } else if kind == .FontCharset {
+                    if has_param {
+                        cur_charset = std.num.clamp(param, 0i32, 255i32).to_u8()
+                    }
+                } else {
+                    match control_kind_to_font_family(kind) {
+                        .Some(fam) => { cur_family = fam },
+                        .None => {
+                            if has_font {
+                                push_escaped_token_text(
+                                    mut name_buf, tok, data, cp,
+                                    mut pending_high, mut skip_ansi, mut uc_skip,
+                                )?
+                            }
+                        },
+                    }
+                }
+            },
+            .PlainText { span } => {
+                if has_font {
+                    let raw: [u8] = span.slice(data)
+                    let i: u64 = 0u64
+                    let n: u64 = raw.len()
+                    while i < n && skip_ansi > 0u16 {
+                        i += 1u64
+                        skip_ansi -= 1u16
+                    }
+                    // Skip formatting indentation whitespace before font name starts.
+                    if name_buf.is_empty() {
+                        while i < n && is_ascii_ws(raw[i]) {
+                            i += 1u64
+                        }
+                    }
+                    // Scan for ';' which terminates a font entry in flat \fonttbl syntax.
+                    let seg_start: u64 = i
+                    while i < n && raw[i] != 59u8 {
+                        i += 1u64
+                    }
+                    if i > seg_start {
+                        if pending_high != 0u16 {
+                            push_utf8_scalar(mut name_buf, 0xFFFDu32)
+                            pending_high = 0u16
+                        }
+                        name_buf.push_bytes(raw[seg_start..i])
+                    }
+                    if i < n && raw[i] == 59u8 {
+                        if pending_high != 0u16 {
+                            push_utf8_scalar(mut name_buf, 0xFFFDu32)
+                            pending_high = 0u16
+                        }
+                        let fname: str = bytes_to_str(name_buf.view_of(), span.start)?
+                        upsert_font(mut table, FontEntry {
+                            id: cur_id,
+                            family: cur_family,
+                            charset: cur_charset,
+                            name: move fname,
+                        })
+                        has_font = false
+                        name_buf.clear()
+                        skip_ansi = 0u16
+                    }
+                }
+            },
+            _ => {
+                if has_font {
+                    push_escaped_token_text(
+                        mut name_buf, tok, data, cp,
+                        mut pending_high, mut skip_ansi, mut uc_skip,
+                    )?
+                }
+            },
+        }
+    }
+}
+
+/// Parse the body of a `{\colortbl ...}` group (after `{` and `\colortbl` were consumed).
+/// A leading empty `;` inserts `Color.auto()` at index 0; each `\redR\greenG\blueB;`
+/// inserts `Color.rgb(R, G, B)` at the next sequential index.
+pub fn parse_color_table(
+    mut lex: RtfTokenIter,
+    data: [u8],
+    mut table: Vec<Color>,
+) fails { RtfError } {
+    let rel_depth: u64 = 1u64
+    let r: u8 = 0u8
+    let g: u8 = 0u8
+    let b: u8 = 0u8
+    let has_comp: bool = false
+
+    while rel_depth > 0u64 {
+        let .Some(tok) = lex.next(data)? else {
+            fail RtfError.UnbalancedGroups { offset: lex.position() }
+        }
+        match tok {
+            .OpeningBracket { .. } => {
+                lex.skip_group(data)?
+            },
+            .ClosingBracket { .. } => {
+                if has_comp {
+                    table.push(Color.rgb(r, g, b))
+                    has_comp = false
+                }
+                rel_depth -= 1u64
+            },
+            .ControlWord { kind, has_param, param, offset, .. } => {
+                match kind {
+                    .ColorRed => {
+                        let v: i32 = if has_param { param } else { 0i32 }
+                        if v < 0i32 || v > 255i32 {
+                            fail RtfError.InvalidColorComponent { offset: offset }
+                        }
+                        r = v.to_u8()
+                        has_comp = true
+                    },
+                    .ColorGreen => {
+                        let v: i32 = if has_param { param } else { 0i32 }
+                        if v < 0i32 || v > 255i32 {
+                            fail RtfError.InvalidColorComponent { offset: offset }
+                        }
+                        g = v.to_u8()
+                        has_comp = true
+                    },
+                    .ColorBlue => {
+                        let v: i32 = if has_param { param } else { 0i32 }
+                        if v < 0i32 || v > 255i32 {
+                            fail RtfError.InvalidColorComponent { offset: offset }
+                        }
+                        b = v.to_u8()
+                        has_comp = true
+                    },
+                    _ => {},
+                }
+            },
+            .PlainText { span } => {
+                let raw: [u8] = span.slice(data)
+                let i: u64 = 0u64
+                let n: u64 = raw.len()
+                while i < n {
+                    if raw[i] == 59u8 {
+                        if has_comp {
+                            table.push(Color.rgb(r, g, b))
+                        } else {
+                            table.push(Color.auto())
+                        }
+                        r = 0u8
+                        g = 0u8
+                        b = 0u8
+                        has_comp = false
+                    }
+                    i += 1u64
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Apply a single formatting control word to `(painter, paragraph)`.
+pub fn apply_format_control_word(
+    kind: ControlKind,
+    has_param: bool,
+    param: i32,
+    offset: u64,
+    default_font: u16,
+    opts: ParseOptions,
+    mut painter: Painter,
+    mut paragraph: Paragraph,
+) fails { RtfError } {
+    let flag_on: bool = if has_param { param != 0i32 } else { true }
+    match kind {
+        .Bold => { painter.bold = flag_on },
+        .Italic => { painter.italic = flag_on },
+        .Underline => { painter.underline = flag_on },
+        .UnderlineNone => { painter.underline = false },
+        .Strike => { painter.strike = flag_on },
+        .Superscript => {
+            painter.superscript = flag_on
+            if flag_on { painter.subscript = false }
+        },
+        .Subscript => {
+            painter.subscript = flag_on
+            if flag_on { painter.superscript = false }
+        },
+        .NoSuperSub => {
+            painter.superscript = false
+            painter.subscript = false
+        },
+        .Smallcaps => { painter.smallcaps = flag_on },
+        .FontRef => {
+            let v: i32 = if has_param { param } else { 0i32 }
+            if v < 0i32 || v > 65535i32 {
+                fail RtfError.InvalidFontId { offset: offset }
+            }
+            painter.font_ref = v.to_u16()
+        },
+        .FontSize => {
+            let v: i32 = if has_param { param } else { 0i32 }
+            if v < 0i32 || v > 65535i32 {
+                fail RtfError.InvalidParameter { offset: offset }
+            }
+            painter.font_size = v.to_u16()
+        },
+        .ColorRef => {
+            let v: i32 = if has_param { param } else { 0i32 }
+            if v < 0i32 || v > 65535i32 {
+                fail RtfError.InvalidColorComponent { offset: offset }
+            }
+            painter.color_ref = v.to_u16()
+        },
+        .ColorBg | .Highlight => {
+            if opts.track_highlight {
+                let v: i32 = if has_param { param } else { 0i32 }
+                if v >= 0i32 && v <= 65535i32 {
+                    painter.highlight_ref = v.to_u16()
+                }
+            }
+        },
+        .Plain => {
+            painter = Painter.with_defaults(default_font, opts.default_font_size)
+        },
+        .Pard => {
+            paragraph = Paragraph.default()
+        },
+        .AlignLeft => { paragraph.alignment = .Left },
+        .AlignRight => { paragraph.alignment = .Right },
+        .AlignCenter => { paragraph.alignment = .Center },
+        .AlignJustify => { paragraph.alignment = .Justify },
+        .SpaceBefore => { paragraph.spacing.before = if has_param { param } else { 0i32 } },
+        .SpaceAfter => { paragraph.spacing.after = if has_param { param } else { 0i32 } },
+        .SpaceBetweenLine => {
+            let v: i32 = if has_param { param } else { 0i32 }
+            paragraph.spacing.between_line = SpaceBetweenLine.from_sl(v)
+        },
+        .SpaceLineMul => { paragraph.spacing.line_multiplier = if has_param { param } else { 0i32 } },
+        .IndentLeft => { paragraph.indent.left = if has_param { param } else { 0i32 } },
+        .IndentRight => { paragraph.indent.right = if has_param { param } else { 0i32 } },
+        .IndentFirst => { paragraph.indent.first_line = if has_param { param } else { 0i32 } },
+        .ParDefTab => { paragraph.tab_width = if has_param { param } else { 0i32 } },
+        .ParStyle => {
+            if has_param && param >= 0i32 && param <= 65535i32 {
+                paragraph.style_ref = param.to_u16()
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Parse the body of a `{\stylesheet ...}` group (after `{` and `\stylesheet` were consumed).
+pub fn parse_stylesheet(
+    mut lex: RtfTokenIter,
+    data: [u8],
+    cp: CodePage,
+    default_font: u16,
+    opts: ParseOptions,
+    mut styles: Vec<StyleEntry>,
+) fails { RtfError } {
+    let rel_depth: u64 = 1u64
+    let in_entry: bool = false
+    let cur_id: u16 = 0u16
+    let cur_is_char: bool = false
+    let cur_painter: Painter = Painter.with_defaults(default_font, opts.default_font_size)
+    let cur_para: Paragraph = Paragraph.default()
+    let name_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pending_high: u16 = 0u16
+    let skip_ansi: u16 = 0u16
+    let uc_skip: u16 = 1u16
+
+    while rel_depth > 0u64 {
+        let .Some(tok) = lex.next(data)? else {
+            fail RtfError.UnbalancedGroups { offset: lex.position() }
+        }
+        match tok {
+            .OpeningBracket { .. } => {
+                if rel_depth >= 2u64 {
+                    lex.skip_group(data)?
+                } else {
+                    rel_depth += 1u64
+                    in_entry = true
+                    cur_id = 0u16
+                    cur_is_char = false
+                    cur_painter = Painter.with_defaults(default_font, opts.default_font_size)
+                    cur_para = Paragraph.default()
+                    name_buf.clear()
+                    pending_high = 0u16
+                    skip_ansi = 0u16
+                    uc_skip = 1u16
+                }
+            },
+            .ClosingBracket { .. } => {
+                if rel_depth == 2u64 && in_entry {
+                    if pending_high != 0u16 {
+                        push_utf8_scalar(mut name_buf, 0xFFFDu32)
+                        pending_high = 0u16
+                    }
+                    let raw: [u8] = name_buf.view_of()
+                    let end_n: u64 = raw.len()
+                    while end_n > 0u64 && raw[end_n - 1u64] == 59u8 {
+                        end_n -= 1u64
+                    }
+                    let sname: str = bytes_to_str(raw[0u64..end_n], 0u64)?
+                    styles.push(StyleEntry {
+                        id: cur_id,
+                        is_character_style: cur_is_char,
+                        name: move sname,
+                        painter: cur_painter,
+                        paragraph: cur_para,
+                    })
+                    in_entry = false
+                }
+                rel_depth -= 1u64
+            },
+            .IgnorableDestination { .. } => {
+                // {\*\cs10 ...} is a valid character style entry inside \stylesheet; do not skip!
+            },
+            .ControlWord { kind, has_param, param, offset, .. } => {
+                if in_entry {
+                    if kind == .ParStyle {
+                        if has_param && param >= 0i32 && param <= 65535i32 {
+                            cur_id = param.to_u16()
+                            cur_is_char = false
+                            cur_para.style_ref = cur_id
+                        }
+                    } else if kind == .CharStyle {
+                        if has_param && param >= 0i32 && param <= 65535i32 {
+                            cur_id = param.to_u16()
+                            cur_is_char = true
+                        }
+                    } else {
+                        apply_format_control_word(
+                            kind, has_param, param, offset,
+                            default_font, opts, mut cur_painter, mut cur_para,
+                        )?
+                        push_escaped_token_text(
+                            mut name_buf, tok, data, cp,
+                            mut pending_high, mut skip_ansi, mut uc_skip,
+                        )?
+                    }
+                }
+            },
+            _ => {
+                if in_entry {
+                    push_escaped_token_text(
+                        mut name_buf, tok, data, cp,
+                        mut pending_high, mut skip_ansi, mut uc_skip,
+                    )?
+                }
+            },
+        }
+    }
+}
+
+priv fn parse_info_text_group(
+    mut lex: RtfTokenIter,
+    data: [u8],
+    cp: CodePage,
+) -> str fails { RtfError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pending_high: u16 = 0u16
+    let skip_ansi: u16 = 0u16
+    let uc_skip: u16 = 1u16
+    let rel_depth: u64 = 1u64
+    while rel_depth > 0u64 {
+        let .Some(tok) = lex.next(data)? else {
+            fail RtfError.UnbalancedGroups { offset: lex.position() }
+        }
+        match tok {
+            .OpeningBracket { .. } => {
+                lex.skip_group(data)?
+            },
+            .ClosingBracket { .. } => {
+                rel_depth -= 1u64
+            },
+            _ => {
+                push_escaped_token_text(
+                    mut out, tok, data, cp,
+                    mut pending_high, mut skip_ansi, mut uc_skip,
+                )?
+            },
+        }
+    }
+    if pending_high != 0u16 {
+        push_utf8_scalar(mut out, 0xFFFDu32)
+    }
+    bytes_to_str(out.view_of(), 0u64)?
+}
+
+priv fn parse_info_datetime_group(
+    mut lex: RtfTokenIter,
+    data: [u8],
+) -> RtfDateTime fails { RtfError } {
+    let dt: RtfDateTime = RtfDateTime.default()
+    let rel_depth: u64 = 1u64
+    while rel_depth > 0u64 {
+        let .Some(tok) = lex.next(data)? else {
+            fail RtfError.UnbalancedGroups { offset: lex.position() }
+        }
+        match tok {
+            .OpeningBracket { .. } => {
+                lex.skip_group(data)?
+            },
+            .ClosingBracket { .. } => {
+                rel_depth -= 1u64
+            },
+            .ControlWord { kind, has_param, param, .. } => {
+                if has_param && param >= 0i32 {
+                    match kind {
+                        .Yr => { dt.year = std.num.clamp(param, 0i32, 65535i32).to_u16() },
+                        .Mo => { dt.month = std.num.clamp(param, 0i32, 255i32).to_u8() },
+                        .Dy => { dt.day = std.num.clamp(param, 0i32, 255i32).to_u8() },
+                        .Hr => { dt.hour = std.num.clamp(param, 0i32, 255i32).to_u8() },
+                        .Min => { dt.minute = std.num.clamp(param, 0i32, 255i32).to_u8() },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    dt
+}
+
+/// Parse the body of an `{\info ...}` group (after `{` and `\info` were consumed).
+pub fn parse_info_group(
+    mut lex: RtfTokenIter,
+    data: [u8],
+    cp: CodePage,
+    mut info: DocumentInfo,
+) fails { RtfError } {
+    let rel_depth: u64 = 1u64
+    while rel_depth > 0u64 {
+        let .Some(tok) = lex.next(data)? else {
+            fail RtfError.UnbalancedGroups { offset: lex.position() }
+        }
+        match tok {
+            .OpeningBracket { .. } => {
+                let .Some(first) = lex.next(data)? else {
+                    fail RtfError.UnbalancedGroups { offset: lex.position() }
+                }
+                match first {
+                    .ClosingBracket { .. } => {},
+                    .ControlWord { kind, .. } => match kind {
+                        .Title => { info.title = parse_info_text_group(mut lex, data, cp)? },
+                        .Author => { info.author = parse_info_text_group(mut lex, data, cp)? },
+                        .Subject => { info.subject = parse_info_text_group(mut lex, data, cp)? },
+                        .Keywords => { info.keywords = parse_info_text_group(mut lex, data, cp)? },
+                        .Operator => { info.operator = parse_info_text_group(mut lex, data, cp)? },
+                        .Creatim => { info.creatim = .Some(parse_info_datetime_group(mut lex, data)?) },
+                        .Revtim => { info.revtim = .Some(parse_info_datetime_group(mut lex, data)?) },
+                        _ => { lex.skip_group(data)? },
+                    },
+                    _ => { lex.skip_group(data)? },
+                }
+            },
+            .ClosingBracket { .. } => {
+                rel_depth -= 1u64
+            },
+            _ => {},
+        }
+    }
+}

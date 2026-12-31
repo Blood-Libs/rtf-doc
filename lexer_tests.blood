@@ -1,0 +1,302 @@
+/// Streaming lexer tests (`RtfTokenIter`), SIMD scanning, control-word delimiter rules,
+/// binary skipping, `skip_group`, and `@budget(max_heap_allocs: 0)` zero-allocation proofs.
+namespace rtf_doc
+
+test "lexer_basic_group_control_words_and_delimiter_space" {
+    let rtf: str = r"{\rtf1\ansi\ansicpg1252\deff0 \b Words in bold\b0  two spaces}"
+    let raw: [u8] = rtf
+    let it: RtfTokenIter = RtfTokenIter.new(raw)
+
+    let .Some(t0) = it.next(raw)? else { assert false; return }
+    assert t0 == .OpeningBracket { offset: 0u64 }
+
+    let .Some(t1) = it.next(raw)? else { assert false; return }
+    match t1 {
+        .ControlWord { name, kind, has_param, param, .. } => {
+            assert bytes_eq_str(name.slice(raw), "rtf")
+            assert kind == .Rtf
+            assert has_param
+            assert param == 1i32
+        },
+        _ => assert false,
+    }
+
+    let .Some(t2) = it.next(raw)? else { assert false; return }
+    match t2 {
+        .ControlWord { kind, has_param, .. } => {
+            assert kind == .Ansi
+            assert !has_param
+        },
+        _ => assert false,
+    }
+
+    let .Some(t3) = it.next(raw)? else { assert false; return }
+    match t3 {
+        .ControlWord { kind, has_param, param, .. } => {
+            assert kind == .AnsiCpg
+            assert has_param
+            assert param == 1252i32
+        },
+        _ => assert false,
+    }
+
+    // \deff0 consumes its single trailing delimiter space before \b
+    let .Some(t4) = it.next(raw)? else { assert false; return }
+    match t4 {
+        .ControlWord { kind, has_param, param, .. } => {
+            assert kind == .Deff
+            assert has_param
+            assert param == 0i32
+        },
+        _ => assert false,
+    }
+
+    // \b consumes exactly one trailing space before "Words in bold"
+    let .Some(t5) = it.next(raw)? else { assert false; return }
+    match t5 {
+        .ControlWord { kind, has_param, .. } => {
+            assert kind == .Bold
+            assert !has_param
+        },
+        _ => assert false,
+    }
+
+    let .Some(t6) = it.next(raw)? else { assert false; return }
+    match t6 {
+        .PlainText { span } => assert bytes_eq_str(span.slice(raw), "Words in bold"),
+        _ => assert false,
+    }
+
+    // \b0 followed by TWO spaces: first space is delimiter, second stays in PlainText!
+    let .Some(t7) = it.next(raw)? else { assert false; return }
+    match t7 {
+        .ControlWord { kind, has_param, param, .. } => {
+            assert kind == .Bold
+            assert has_param
+            assert param == 0i32
+        },
+        _ => assert false,
+    }
+
+    let .Some(t8) = it.next(raw)? else { assert false; return }
+    match t8 {
+        .PlainText { span } => assert bytes_eq_str(span.slice(raw), " two spaces"),
+        _ => assert false,
+    }
+
+    let .Some(t9) = it.next(raw)? else { assert false; return }
+    assert t9 == .ClosingBracket { offset: raw.len() - 1u64 }
+    assert it.next(raw)?.is_none()
+}
+
+test "lexer_negative_params_and_non_digit_hyphen" {
+    let rtf: str = r"{\fi-720\u-10179\foo-bar}"
+    let raw: [u8] = rtf
+    let it: RtfTokenIter = RtfTokenIter.new(raw)
+
+    let _ = it.next(raw)? // {
+    let .Some(t1) = it.next(raw)? else { assert false; return }
+    match t1 {
+        .ControlWord { kind, has_param, param, .. } => {
+            assert kind == .IndentFirst
+            assert has_param
+            assert param == -720i32
+        },
+        _ => assert false,
+    }
+    let .Some(t2) = it.next(raw)? else { assert false; return }
+    match t2 {
+        .ControlWord { kind, has_param, param, .. } => {
+            assert kind == .Unicode
+            assert has_param
+            assert param == -10179i32
+        },
+        _ => assert false,
+    }
+    // \foo-bar: '-' not followed by digit is PlainText, not a parameter!
+    let .Some(t3) = it.next(raw)? else { assert false; return }
+    match t3 {
+        .ControlWord { name, kind, has_param, .. } => {
+            assert bytes_eq_str(name.slice(raw), "foo")
+            assert kind == .Unknown
+            assert !has_param
+        },
+        _ => assert false,
+    }
+    let .Some(t4) = it.next(raw)? else { assert false; return }
+    match t4 {
+        .PlainText { span } => assert bytes_eq_str(span.slice(raw), "-bar"),
+        _ => assert false,
+    }
+}
+
+test "lexer_control_symbols_escapes_hex_and_crlf" {
+    let rtf: str = "{\\*\\~\\_\\-\\\\\\{\\}\\'e9\\'80\\\nraw\r\ntext}"
+    let raw: [u8] = rtf
+    let it: RtfTokenIter = RtfTokenIter.new(raw)
+
+    let .Some(t0) = it.next(raw)? else { assert false; return }
+    assert t0 == .OpeningBracket { offset: 0u64 }
+
+    let .Some(t1) = it.next(raw)? else { assert false; return }
+    match t1 { .IgnorableDestination { .. } => {}, _ => assert false }
+
+    let .Some(t2) = it.next(raw)? else { assert false; return }
+    match t2 { .NonBreakingSpace { .. } => {}, _ => assert false }
+
+    let .Some(t3) = it.next(raw)? else { assert false; return }
+    match t3 { .NonBreakingHyphen { .. } => {}, _ => assert false }
+
+    let .Some(t4) = it.next(raw)? else { assert false; return }
+    match t4 { .OptionalHyphen { .. } => {}, _ => assert false }
+
+    let .Some(t5) = it.next(raw)? else { assert false; return }
+    match t5 { .EscapedChar { byte, .. } => assert byte == 92u8, _ => assert false }
+
+    let .Some(t6) = it.next(raw)? else { assert false; return }
+    match t6 { .EscapedChar { byte, .. } => assert byte == 123u8, _ => assert false }
+
+    let .Some(t7) = it.next(raw)? else { assert false; return }
+    match t7 { .EscapedChar { byte, .. } => assert byte == 125u8, _ => assert false }
+
+    let .Some(t8) = it.next(raw)? else { assert false; return }
+    match t8 { .HexByte { byte, .. } => assert byte == 0xE9u8, _ => assert false }
+
+    let .Some(t9) = it.next(raw)? else { assert false; return }
+    match t9 { .HexByte { byte, .. } => assert byte == 0x80u8, _ => assert false }
+
+    let .Some(t10) = it.next(raw)? else { assert false; return }
+    match t10 { .CRLF { .. } => {}, _ => assert false }
+
+    // Unescaped \r\n between "raw" and "text" is skipped cleanly by lexer
+    let .Some(t11) = it.next(raw)? else { assert false; return }
+    match t11 { .PlainText { span } => assert bytes_eq_str(span.slice(raw), "raw"), _ => assert false }
+
+    let .Some(t12) = it.next(raw)? else { assert false; return }
+    match t12 { .PlainText { span } => assert bytes_eq_str(span.slice(raw), "text"), _ => assert false }
+
+    let .Some(t13) = it.next(raw)? else { assert false; return }
+    match t13 { .ClosingBracket { .. } => {}, _ => assert false }
+    assert it.next(raw)?.is_none()
+}
+
+test "lexer_escaped_backslash_before_closing_brace_and_long_simd_plain" {
+    let rtf: str = r"{\f0 C:\\}ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()_+-=[]|;:,./<>?}"
+    let raw: [u8] = rtf
+    let it: RtfTokenIter = RtfTokenIter.new(raw)
+
+    let _ = it.next(raw)? // {
+    let _ = it.next(raw)? // \f0
+    let .Some(t2) = it.next(raw)? else { assert false; return }
+    match t2 { .PlainText { span } => assert bytes_eq_str(span.slice(raw), "C:"), _ => assert false }
+    let .Some(t3) = it.next(raw)? else { assert false; return }
+    match t3 { .EscapedChar { byte, .. } => assert byte == 92u8, _ => assert false }
+    let .Some(t4) = it.next(raw)? else { assert false; return }
+    match t4 { .ClosingBracket { .. } => {}, _ => assert false }
+    // >64-byte plain text run exercises the wide SIMD nibble stop path
+    let .Some(t5) = it.next(raw)? else { assert false; return }
+    match t5 {
+        .PlainText { span } => {
+            assert span.len() == 87u64
+            assert bytes_eq_str(span.slice(raw), "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()_+-=[]|;:,./<>?")
+        },
+        _ => assert false,
+    }
+}
+
+test "lexer_skip_group_handles_nested_escaped_braces_and_bin" {
+    // Nested braces, escaped \{ and \}, and \bin3 containing literal `}}}` inside a skipped group!
+    let rtf: str = r"{{\*\pict\bin3 }}} {nested \{ \}} \\}visible}"
+    let raw: [u8] = rtf
+    let it: RtfTokenIter = RtfTokenIter.new(raw)
+    let _ = it.next(raw)? // outer {
+    let _ = it.next(raw)? // inner {
+    it.skip_group(raw)?
+    let .Some(vis) = it.next(raw)? else { assert false; return }
+    match vis {
+        .PlainText { span } => assert bytes_eq_str(span.slice(raw), "visible"),
+        _ => assert false,
+    }
+    let .Some(cl) = it.next(raw)? else { assert false; return }
+    match cl { .ClosingBracket { .. } => {}, _ => assert false }
+}
+
+test "lexer_invalid_hex_and_overflow_param_errors" {
+    let bad_hex: [u8] = r"{\'zz}"
+    let it1: RtfTokenIter = RtfTokenIter.new(bad_hex)
+    let _ = it1.next(bad_hex)?
+    match try it1.next(bad_hex) {
+        .Ok(_) => assert false,
+        .Err(e) => match e { .InvalidHexEscape { .. } => {}, _ => assert false },
+    }
+
+    let trunc_hex: [u8] = r"{\'a}"
+    let it2: RtfTokenIter = RtfTokenIter.new(trunc_hex)
+    let _ = it2.next(trunc_hex)?
+    match try it2.next(trunc_hex) {
+        .Ok(_) => assert false,
+        .Err(e) => match e { .InvalidHexEscape { .. } => {}, _ => assert false },
+    }
+
+    let big_param: [u8] = r"{\fs99999999999999}"
+    let it3: RtfTokenIter = RtfTokenIter.new(big_param)
+    let _ = it3.next(big_param)?
+    match try it3.next(big_param) {
+        .Ok(_) => assert false,
+        .Err(e) => match e { .InvalidParameter { .. } => {}, _ => assert false },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lex_count_zero_alloc(data: [u8]) -> u64 fails { RtfError } {
+    let it: RtfTokenIter = RtfTokenIter.new(data)
+    let count: u64 = 0u64
+    loop {
+        let .Some(tok) = it.next(data)? else { break }
+        match tok {
+            .PlainText { span } => { count += span.len() },
+            _ => { count += 1u64 },
+        }
+    }
+    count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stream_doc_zero_alloc(data: [u8]) -> (u64, u64, u64) fails { RtfError } {
+    let st: RtfDocStream = RtfDocStream.new(data)
+    let fonts: u64 = 0u64
+    let colors: u64 = 0u64
+    let text_bytes: u64 = 0u64
+    loop {
+        let .Some(ev) = st.next(data)? else { break }
+        match ev {
+            .Font { .. } => { fonts += 1u64 },
+            .Color { color, .. } => { if !color.is_auto { colors += 1u64 } },
+            .TextSpan { span } => { text_bytes += span.len() },
+            .TextChar { ch } => { text_bytes += ch.len.to_u64() },
+            _ => {},
+        }
+    }
+    (fonts, colors, text_bytes)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn extract_plain_slice_zero_alloc(data: [u8]) -> u64 fails { RtfError } {
+    let out: [u8; 512] = [0u8; 512]
+    extract_plain_text_to_slice(data, mut out)?
+}
+
+test "zero_alloc_budget_proofs_lexer_stream_and_plain_extract" {
+    let sample: str = r"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fswiss\fcharset0 Helvetica;}{\f1\froman\fcharset0 Georgia;}}{\colortbl;\red0\green0\blue0;\red200\green40\blue20;}{\*\generator BloodTest;}\pard\ql\f0\fs24\cf1 Hello {\b bold} world\emdash caf\'e9 \u9731?\par}"
+    let raw: [u8] = sample
+    let tok_score: u64 = lex_count_zero_alloc(raw)?
+    assert tok_score > 40u64
+
+    let (fonts, colors, tbytes) = stream_doc_zero_alloc(raw)?
+    assert fonts == 2u64
+    assert colors == 2u64
+    assert tbytes > 20u64
+
+    let plain_len: u64 = extract_plain_slice_zero_alloc(raw)?
+    assert plain_len == tbytes
+}

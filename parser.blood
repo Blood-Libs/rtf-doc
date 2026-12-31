@@ -1,0 +1,1531 @@
+/// Structured RTF 1.9.1 document parser (`parse`, `parse_bytes`, `parse_with_options`),
+/// 1-pass direct plain-text extractor (`extract_plain_text`, `extract_plain_text_into`,
+/// `extract_plain_text_to_slice`), and zero-allocation streaming document cursor
+/// (`RtfDocStream` / `RtfStreamEvent`).
+namespace rtf_doc
+
+// ---------------------------------------------------------------------------
+// Internal Graphic-State Stack Frame (`ParserState`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct ParserState {
+    pub painter: Painter,
+    pub paragraph: Paragraph,
+    pub uc_skip: u16,
+}
+
+priv fn ParserState.with_defaults(default_font: u16, default_font_size: u16) -> ParserState {
+    ParserState {
+        painter: Painter.with_defaults(default_font, default_font_size),
+        paragraph: Paragraph.default(),
+        uc_skip: 1u16,
+    }
+}
+
+priv fn special_char_for_control(kind: ControlKind, opts: ParseOptions) -> Option<Utf8Char> {
+    match kind {
+        .Par => if opts.par_emits_newline { .Some(encode_utf8_char(10u32)) } else { .None },
+        .Line => .Some(encode_utf8_char(10u32)),
+        .Tab => .Some(encode_utf8_char(9u32)),
+        .Emdash => .Some(encode_utf8_char(0x2014u32)),
+        .Endash => .Some(encode_utf8_char(0x2013u32)),
+        .Bullet => .Some(encode_utf8_char(0x2022u32)),
+        .Lquote => .Some(encode_utf8_char(0x2018u32)),
+        .Rquote => .Some(encode_utf8_char(0x2019u32)),
+        .Ldblquote => .Some(encode_utf8_char(0x201Cu32)),
+        .Rdblquote => .Some(encode_utf8_char(0x201Du32)),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Streaming Document Parser (`RtfDocStream`)
+// ---------------------------------------------------------------------------
+
+/// Streaming event emitted by `RtfDocStream.next` without heap allocations.
+@derive(Copy, Eq, Show)
+pub enum RtfStreamEvent {
+    /// Document character set (`\ansi`, `\mac`, `\pc`, `\pca`).
+    Charset { charset: CharacterSet },
+    /// ANSI codepage declaration (`\ansicpgN`).
+    AnsiCpg { code_page: u16 },
+    /// Default font identifier (`\deffN`).
+    Deff { font_id: u16 },
+    /// Font table entry streamed from `{\fonttbl ...}` (zero-copy `name` span).
+    Font { id: u16, family: FontFamily, charset: u8, name: Span },
+    /// Color table entry streamed from `{\colortbl ...}` (`id` is 0-based index; index 0 is auto when `;` starts the table).
+    Color { id: u16, color: Color },
+    /// Zero-copy plain-text body run under the stream's active `current_painter()` and `current_paragraph()`.
+    TextSpan { span: Span },
+    /// Decoded 1..=4 byte UTF-8 body character (from escapes, `\uN`, `\'hh`, `\tab`, `\line`, `\par`, etc.).
+    TextChar { ch: Utf8Char },
+}
+
+priv const STREAM_MODE_BODY: u8 = 0u8
+priv const STREAM_MODE_FONTTBL: u8 = 1u8
+priv const STREAM_MODE_COLORTBL: u8 = 2u8
+
+/// Zero-allocation single-pass streaming RTF 1.9.1 document parser.
+/// Uses a fixed 64-entry stack for `{ ... }` graphic state inheritance (`MAX_GROUP_DEPTH`)
+/// and streams header tables (`\fonttbl`, `\colortbl`) plus body text events directly
+/// without heap allocations (`@budget(max_heap_allocs: 0)` compatible).
+pub struct RtfDocStream {
+    priv lex: RtfTokenIter,
+    priv opts: ParseOptions,
+    priv stack: [ParserState; 64],
+    priv depth: u64,
+    priv started: bool,
+    priv finished: bool,
+    priv mode: u8,
+    priv sub_depth: u64,
+    priv charset: CharacterSet,
+    priv has_ansicpg: bool,
+    priv codepage: CodePage,
+    priv deff: u16,
+    priv style_gen: u64,
+    // Unicode surrogate & \ucN fallback skip state
+    priv pending_high: u16,
+    priv skip_ansi: u16,
+    priv has_deferred_tok: bool,
+    priv deferred_tok: RtfToken,
+    // Sub-parser state for streaming \fonttbl
+    priv f_has: bool,
+    priv f_id: u16,
+    priv f_fam: FontFamily,
+    priv f_charset: u8,
+    priv f_name: Span,
+    // Sub-parser state for streaming \colortbl
+    priv c_next_id: u16,
+    priv c_r: u8,
+    priv c_g: u8,
+    priv c_b: u8,
+    priv c_has: bool,
+    priv c_semi_span: Span,
+    priv c_semi_pos: u64,
+}
+
+/// Create a new `RtfDocStream` using default Microsoft RTF 1.9.1 `ParseOptions`.
+pub fn RtfDocStream.new(data: [u8]) -> RtfDocStream {
+    RtfDocStream.with_options(data, ParseOptions.default())
+}
+
+/// Create a new `RtfDocStream` with explicit `ParseOptions`.
+pub fn RtfDocStream.with_options(data: [u8], opts: ParseOptions) -> RtfDocStream {
+    let init: ParserState = ParserState.with_defaults(0u16, opts.default_font_size)
+    RtfDocStream {
+        lex: RtfTokenIter.new_trimmed(data),
+        opts: opts,
+        stack: [init; 64],
+        depth: 0u64,
+        started: false,
+        finished: false,
+        mode: STREAM_MODE_BODY,
+        sub_depth: 0u64,
+        charset: .Ansi,
+        has_ansicpg: false,
+        codepage: .Windows1252,
+        deff: 0u16,
+        style_gen: 1u64,
+        pending_high: 0u16,
+        skip_ansi: 0u16,
+        has_deferred_tok: false,
+        deferred_tok: .OpeningBracket { offset: 0u64 },
+        f_has: false,
+        f_id: 0u16,
+        f_fam: .Nil,
+        f_charset: 0u8,
+        f_name: Span.EMPTY,
+        c_next_id: 0u16,
+        c_r: 0u8,
+        c_g: 0u8,
+        c_b: 0u8,
+        c_has: false,
+        c_semi_span: Span.EMPTY,
+        c_semi_pos: 0u64,
+    }
+}
+
+/// Active `Painter` graphic state at the top of the group stack.
+@inline
+pub fn RtfDocStream.current_painter(s: RtfDocStream) -> Painter {
+    if s.depth > 0u64 {
+        s.stack[s.depth - 1u64].painter
+    } else {
+        s.stack[0u64].painter
+    }
+}
+
+/// Active `Paragraph` layout state at the top of the group stack.
+@inline
+pub fn RtfDocStream.current_paragraph(s: RtfDocStream) -> Paragraph {
+    if s.depth > 0u64 {
+        s.stack[s.depth - 1u64].paragraph
+    } else {
+        s.stack[0u64].paragraph
+    }
+}
+
+/// Monotonic generation counter incremented whenever `Painter` or `Paragraph` may change.
+@inline(always)
+pub fn RtfDocStream.style_gen(s: RtfDocStream) -> u64 {
+    s.style_gen
+}
+
+/// Current active codepage for `\'hh` decoding.
+@inline(always)
+pub fn RtfDocStream.active_codepage(s: RtfDocStream) -> CodePage {
+    s.codepage
+}
+
+priv fn RtfDocStream.next_fonttbl(mut s: RtfDocStream, data: [u8]) -> Option<RtfStreamEvent> fails { RtfError } {
+    while s.sub_depth > 0u64 {
+        let .Some(tok) = s.lex.next(data)? else {
+            fail RtfError.UnbalancedGroups { offset: s.lex.position() }
+        }
+        match tok {
+            .OpeningBracket { .. } => {
+                if s.sub_depth >= 2u64 {
+                    s.lex.skip_group(data)?
+                } else {
+                    s.sub_depth += 1u64
+                }
+            },
+            .ClosingBracket { .. } => {
+                s.sub_depth -= 1u64
+                if s.sub_depth == 0u64 {
+                    s.mode = STREAM_MODE_BODY
+                    s.depth -= 1u64
+                    s.style_gen += 1u64
+                }
+                if s.f_has {
+                    let ev: RtfStreamEvent = .Font {
+                        id: s.f_id,
+                        family: s.f_fam,
+                        charset: s.f_charset,
+                        name: trim_end_semicolons(data, s.f_name),
+                    }
+                    s.f_has = false
+                    s.f_name = Span.EMPTY
+                    return .Some(ev)
+                }
+            },
+            .IgnorableDestination { .. } => {
+                s.lex.skip_group(data)?
+                s.sub_depth -= 1u64
+                if s.sub_depth == 0u64 {
+                    s.mode = STREAM_MODE_BODY
+                    s.depth -= 1u64
+                    s.style_gen += 1u64
+                }
+            },
+            .ControlWord { kind, has_param, param, offset, .. } => {
+                if kind == .FontRef {
+                    if !has_param || param < 0i32 || param > 65535i32 {
+                        fail RtfError.InvalidFontId { offset: offset }
+                    }
+                    let new_id: u16 = param.to_u16()
+                    if s.f_has {
+                        let ev: RtfStreamEvent = .Font {
+                            id: s.f_id,
+                            family: s.f_fam,
+                            charset: s.f_charset,
+                            name: trim_end_semicolons(data, s.f_name),
+                        }
+                        s.f_id = new_id
+                        s.f_fam = .Nil
+                        s.f_charset = 0u8
+                        s.f_name = Span.EMPTY
+                        return .Some(ev)
+                    }
+                    s.f_has = true
+                    s.f_id = new_id
+                    s.f_fam = .Nil
+                    s.f_charset = 0u8
+                    s.f_name = Span.EMPTY
+                } else if kind == .FontCharset {
+                    if has_param {
+                        s.f_charset = std.num.clamp(param, 0i32, 255i32).to_u8()
+                    }
+                } else {
+                    match control_kind_to_font_family(kind) {
+                        .Some(fam) => { s.f_fam = fam },
+                        .None => {},
+                    }
+                }
+            },
+            .PlainText { span } => {
+                if s.f_has {
+                    let raw: [u8] = span.slice(data)
+                    let i: u64 = 0u64
+                    let n: u64 = raw.len()
+                    if s.f_name.is_empty() {
+                        while i < n && is_ascii_ws(raw[i]) {
+                            i += 1u64
+                        }
+                    }
+                    let seg_start: u64 = i
+                    while i < n && raw[i] != 59u8 {
+                        i += 1u64
+                    }
+                    if i > seg_start {
+                        s.f_name = Span.new(span.start + seg_start, span.start + i)
+                    }
+                    if i < n && raw[i] == 59u8 {
+                        let ev: RtfStreamEvent = .Font {
+                            id: s.f_id,
+                            family: s.f_fam,
+                            charset: s.f_charset,
+                            name: s.f_name,
+                        }
+                        s.f_has = false
+                        s.f_name = Span.EMPTY
+                        return .Some(ev)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    s.mode = STREAM_MODE_BODY
+    .None
+}
+
+priv fn RtfDocStream.next_colortbl(mut s: RtfDocStream, data: [u8]) -> Option<RtfStreamEvent> fails { RtfError } {
+    // Drain remaining semicolons in a buffered PlainText span (e.g. `;;`)
+    while s.c_semi_pos < s.c_semi_span.end {
+        let b: u8 = data[s.c_semi_pos]
+        s.c_semi_pos += 1u64
+        if b == 59u8 {
+            let cid: u16 = s.c_next_id
+            s.c_next_id += 1u16
+            let col: Color = if s.c_has { Color.rgb(s.c_r, s.c_g, s.c_b) } else { Color.auto() }
+            s.c_r = 0u8
+            s.c_g = 0u8
+            s.c_b = 0u8
+            s.c_has = false
+            return .Some(.Color { id: cid, color: col })
+        }
+    }
+
+    while s.sub_depth > 0u64 {
+        let .Some(tok) = s.lex.next(data)? else {
+            fail RtfError.UnbalancedGroups { offset: s.lex.position() }
+        }
+        match tok {
+            .OpeningBracket { .. } => {
+                s.lex.skip_group(data)?
+            },
+            .ClosingBracket { .. } => {
+                s.sub_depth -= 1u64
+                if s.sub_depth == 0u64 {
+                    s.mode = STREAM_MODE_BODY
+                    s.depth -= 1u64
+                    s.style_gen += 1u64
+                }
+                if s.c_has {
+                    let cid: u16 = s.c_next_id
+                    s.c_next_id += 1u16
+                    let col: Color = Color.rgb(s.c_r, s.c_g, s.c_b)
+                    s.c_r = 0u8
+                    s.c_g = 0u8
+                    s.c_b = 0u8
+                    s.c_has = false
+                    return .Some(.Color { id: cid, color: col })
+                }
+            },
+            .ControlWord { kind, has_param, param, offset, .. } => {
+                match kind {
+                    .ColorRed => {
+                        let v: i32 = if has_param { param } else { 0i32 }
+                        if v < 0i32 || v > 255i32 {
+                            fail RtfError.InvalidColorComponent { offset: offset }
+                        }
+                        s.c_r = v.to_u8()
+                        s.c_has = true
+                    },
+                    .ColorGreen => {
+                        let v: i32 = if has_param { param } else { 0i32 }
+                        if v < 0i32 || v > 255i32 {
+                            fail RtfError.InvalidColorComponent { offset: offset }
+                        }
+                        s.c_g = v.to_u8()
+                        s.c_has = true
+                    },
+                    .ColorBlue => {
+                        let v: i32 = if has_param { param } else { 0i32 }
+                        if v < 0i32 || v > 255i32 {
+                            fail RtfError.InvalidColorComponent { offset: offset }
+                        }
+                        s.c_b = v.to_u8()
+                        s.c_has = true
+                    },
+                    _ => {},
+                }
+            },
+            .PlainText { span } => {
+                s.c_semi_span = span
+                s.c_semi_pos = span.start
+                while s.c_semi_pos < s.c_semi_span.end {
+                    let b: u8 = data[s.c_semi_pos]
+                    s.c_semi_pos += 1u64
+                    if b == 59u8 {
+                        let cid: u16 = s.c_next_id
+                        s.c_next_id += 1u16
+                        let col: Color = if s.c_has { Color.rgb(s.c_r, s.c_g, s.c_b) } else { Color.auto() }
+                        s.c_r = 0u8
+                        s.c_g = 0u8
+                        s.c_b = 0u8
+                        s.c_has = false
+                        return .Some(.Color { id: cid, color: col })
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    s.mode = STREAM_MODE_BODY
+    .None
+}
+
+/// Pull the next `RtfStreamEvent` from the document without heap allocation.
+pub fn RtfDocStream.next(mut s: RtfDocStream, data: [u8]) -> Option<RtfStreamEvent> fails { RtfError } {
+    if s.finished {
+        return .None
+    }
+
+    if !s.started {
+        s.started = true
+        if s.lex.is_done() {
+            s.finished = true
+            fail RtfError.EmptyInput
+        }
+        let .Some(first) = s.lex.next(data)? else {
+            s.finished = true
+            fail RtfError.EmptyInput
+        }
+        match first {
+            .OpeningBracket { .. } => {
+                s.stack[0u64] = ParserState.with_defaults(0u16, s.opts.default_font_size)
+                s.depth = 1u64
+                s.style_gen += 1u64
+            },
+            _ => {
+                s.finished = true
+                fail RtfError.ExpectedOpenGroup { offset: 0u64 }
+            },
+        }
+    }
+
+    loop {
+        if s.mode == STREAM_MODE_FONTTBL {
+            let ev: Option<RtfStreamEvent> = s.next_fonttbl(data)?
+            if ev.is_some() { return ev }
+        } else if s.mode == STREAM_MODE_COLORTBL {
+            let ev: Option<RtfStreamEvent> = s.next_colortbl(data)?
+            if ev.is_some() { return ev }
+        }
+
+        let tok_opt: Option<RtfToken> = if s.has_deferred_tok {
+            s.has_deferred_tok = false
+            .Some(s.deferred_tok)
+        } else {
+            s.lex.next(data)?
+        }
+
+        let .Some(tok) = tok_opt else {
+            if s.pending_high != 0u16 {
+                s.pending_high = 0u16
+                return .Some(.TextChar { ch: encode_utf8_char(0xFFFDu32) })
+            }
+            if s.depth != 0u64 {
+                s.finished = true
+                fail RtfError.UnbalancedGroups { offset: s.lex.position() }
+            }
+            s.finished = true
+            return .None
+        }
+
+        match tok {
+            .OpeningBracket { offset } => {
+                if s.pending_high != 0u16 {
+                    s.pending_high = 0u16
+                    s.has_deferred_tok = true
+                    s.deferred_tok = tok
+                    return .Some(.TextChar { ch: encode_utf8_char(0xFFFDu32) })
+                }
+                if s.depth == 0u64 {
+                    s.finished = true
+                    fail RtfError.UnbalancedGroups { offset: offset }
+                }
+                let lim: u64 = if s.opts.max_depth < 64u64 { s.opts.max_depth } else { 64u64 }
+                if s.depth >= lim {
+                    s.finished = true
+                    fail RtfError.GroupDepthExceeded { offset: offset, limit: s.opts.max_depth }
+                }
+                // Peek first token inside the new group to detect header/ignorable destinations
+                // (allowing formatting indentation whitespace between `{` and a destination).
+                let .Some(first_in) = s.lex.next(data)? else {
+                    s.finished = true
+                    fail RtfError.UnbalancedGroups { offset: s.lex.position() }
+                }
+                match first_in {
+                    .PlainText { span } => {
+                        if is_all_ascii_ws(span.slice(data)) {
+                            let saved: RtfTokenIter = s.lex
+                            let peek: Option<RtfToken> = s.lex.next(data)?
+                            match peek {
+                                .Some(pt) => match pt {
+                                    .IgnorableDestination { .. } => {
+                                        first_in = pt
+                                    },
+                                    .ControlWord { kind, .. } => {
+                                        if kind == .FontTable || kind == .ColorTable || kind == .StyleSheet
+                                            || kind == .Info
+                                            || (s.opts.skip_known_destinations && is_known_ignorable_destination(kind)) {
+                                            first_in = pt
+                                        } else {
+                                            s.lex = saved
+                                        }
+                                    },
+                                    _ => { s.lex = saved },
+                                },
+                                .None => { s.lex = saved },
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                match first_in {
+                    .IgnorableDestination { .. } => {
+                        s.lex.skip_group(data)?
+                    },
+                    .ClosingBracket { .. } => {
+                        // Empty group `{}`: no state change.
+                    },
+                    .ControlWord { kind, .. } => {
+                        if kind == .FontTable {
+                            s.stack[s.depth] = s.stack[s.depth - 1u64]
+                            s.depth += 1u64
+                            s.mode = STREAM_MODE_FONTTBL
+                            s.sub_depth = 1u64
+                            s.f_has = false
+                            s.f_name = Span.EMPTY
+                        } else if kind == .ColorTable {
+                            s.stack[s.depth] = s.stack[s.depth - 1u64]
+                            s.depth += 1u64
+                            s.mode = STREAM_MODE_COLORTBL
+                            s.sub_depth = 1u64
+                            s.c_next_id = 0u16
+                            s.c_r = 0u8
+                            s.c_g = 0u8
+                            s.c_b = 0u8
+                            s.c_has = false
+                            s.c_semi_span = Span.EMPTY
+                            s.c_semi_pos = 0u64
+                        } else if kind == .StyleSheet || kind == .Info
+                            || (s.opts.skip_known_destinations && is_known_ignorable_destination(kind)) {
+                            s.lex.skip_group(data)?
+                        } else {
+                            // Normal formatting group
+                            s.stack[s.depth] = s.stack[s.depth - 1u64]
+                            s.depth += 1u64
+                            s.has_deferred_tok = true
+                            s.deferred_tok = first_in
+                        }
+                    },
+                    _ => {
+                        s.stack[s.depth] = s.stack[s.depth - 1u64]
+                        s.depth += 1u64
+                        s.has_deferred_tok = true
+                        s.deferred_tok = first_in
+                    },
+                }
+            },
+            .ClosingBracket { offset } => {
+                if s.pending_high != 0u16 {
+                    s.pending_high = 0u16
+                    s.has_deferred_tok = true
+                    s.deferred_tok = tok
+                    return .Some(.TextChar { ch: encode_utf8_char(0xFFFDu32) })
+                }
+                if s.depth == 0u64 {
+                    s.finished = true
+                    fail RtfError.UnbalancedGroups { offset: offset }
+                }
+                s.depth -= 1u64
+                s.style_gen += 1u64
+                if s.depth == 0u64 {
+                    // Verify no trailing non-whitespace tokens after closing the root RTF group.
+                    let rem: Option<RtfToken> = s.lex.next(data)?
+                    if rem.is_some() {
+                        s.finished = true
+                        fail RtfError.ExpectedCloseGroup { offset: s.lex.position() }
+                    }
+                    s.finished = true
+                    return .None
+                }
+            },
+            .IgnorableDestination { .. } => {
+                // `\*` at non-start of group: skip remainder of current group
+                if s.depth > 0u64 {
+                    s.lex.skip_group(data)?
+                    s.depth -= 1u64
+                    s.style_gen += 1u64
+                }
+            },
+            .CRLF { .. } => {
+                if s.pending_high != 0u16 {
+                    s.pending_high = 0u16
+                    s.has_deferred_tok = true
+                    s.deferred_tok = tok
+                    return .Some(.TextChar { ch: encode_utf8_char(0xFFFDu32) })
+                }
+                return .Some(.TextChar { ch: encode_utf8_char(10u32) })
+            },
+            .PlainText { span } => {
+                let st: u64 = span.start
+                let en: u64 = span.end
+                if s.opts.skip_plain_unicode_fallbacks {
+                    while st < en && s.skip_ansi > 0u16 {
+                        st += 1u64
+                        s.skip_ansi -= 1u16
+                    }
+                }
+                if st < en {
+                    if s.pending_high != 0u16 {
+                        s.pending_high = 0u16
+                        s.has_deferred_tok = true
+                        s.deferred_tok = .PlainText { span: Span.new(st, en) }
+                        return .Some(.TextChar { ch: encode_utf8_char(0xFFFDu32) })
+                    }
+                    return .Some(.TextSpan { span: Span.new(st, en) })
+                }
+            },
+            .HexByte { byte, .. } => {
+                if s.skip_ansi > 0u16 {
+                    s.skip_ansi -= 1u16
+                } else {
+                    if s.pending_high != 0u16 {
+                        s.pending_high = 0u16
+                        s.has_deferred_tok = true
+                        s.deferred_tok = tok
+                        return .Some(.TextChar { ch: encode_utf8_char(0xFFFDu32) })
+                    }
+                    let cp_used: CodePage = if s.opts.raw_latin1_hex { .Latin1 } else { s.codepage }
+                    return .Some(.TextChar { ch: encode_utf8_char(decode_codepage_byte(cp_used, byte)) })
+                }
+            },
+            .EscapedChar { byte, .. } => {
+                if s.opts.skip_plain_unicode_fallbacks && s.skip_ansi > 0u16 {
+                    s.skip_ansi -= 1u16
+                } else {
+                    if s.pending_high != 0u16 {
+                        s.pending_high = 0u16
+                        s.has_deferred_tok = true
+                        s.deferred_tok = tok
+                        return .Some(.TextChar { ch: encode_utf8_char(0xFFFDu32) })
+                    }
+                    return .Some(.TextChar { ch: encode_utf8_char(byte.to_u32()) })
+                }
+            },
+            .NonBreakingSpace { .. } => {
+                if s.pending_high != 0u16 {
+                    s.pending_high = 0u16
+                    s.has_deferred_tok = true
+                    s.deferred_tok = tok
+                    return .Some(.TextChar { ch: encode_utf8_char(0xFFFDu32) })
+                }
+                return .Some(.TextChar { ch: encode_utf8_char(0x00A0u32) })
+            },
+            .NonBreakingHyphen { .. } => {
+                if s.pending_high != 0u16 {
+                    s.pending_high = 0u16
+                    s.has_deferred_tok = true
+                    s.deferred_tok = tok
+                    return .Some(.TextChar { ch: encode_utf8_char(0xFFFDu32) })
+                }
+                return .Some(.TextChar { ch: encode_utf8_char(0x2011u32) })
+            },
+            .OptionalHyphen { .. } => {
+                if s.pending_high != 0u16 {
+                    s.pending_high = 0u16
+                    s.has_deferred_tok = true
+                    s.deferred_tok = tok
+                    return .Some(.TextChar { ch: encode_utf8_char(0xFFFDu32) })
+                }
+                return .Some(.TextChar { ch: encode_utf8_char(0x00ADu32) })
+            },
+            .ControlSymbol { .. } => {},
+            .ControlWord { kind, has_param, param, offset, .. } => {
+                let top: u64 = s.depth - 1u64
+                if kind == .Bin {
+                    if has_param && param > 0i32 {
+                        s.lex.skip_binary(param.to_u64())
+                    }
+                } else if kind == .Ansi {
+                    s.charset = .Ansi
+                    if !s.has_ansicpg { s.codepage = .Windows1252 }
+                    return .Some(.Charset { charset: .Ansi })
+                } else if kind == .Mac {
+                    s.charset = .Mac
+                    if !s.has_ansicpg { s.codepage = .MacRoman }
+                    return .Some(.Charset { charset: .Mac })
+                } else if kind == .Pc {
+                    s.charset = .Pc
+                    if !s.has_ansicpg { s.codepage = .Cp437 }
+                    return .Some(.Charset { charset: .Pc })
+                } else if kind == .Pca {
+                    s.charset = .Pca
+                    if !s.has_ansicpg { s.codepage = .Cp850 }
+                    return .Some(.Charset { charset: .Pca })
+                } else if kind == .AnsiCpg {
+                    let v: i32 = if has_param { param } else { 0i32 }
+                    if v < 0i32 || v > 65535i32 {
+                        fail RtfError.InvalidParameter { offset: offset }
+                    }
+                    let cpg: u16 = v.to_u16()
+                    s.has_ansicpg = true
+                    s.codepage = CodePage.from_ansicpg(cpg)
+                    return .Some(.AnsiCpg { code_page: cpg })
+                } else if kind == .Deff {
+                    if has_param && param >= 0i32 && param <= 65535i32 {
+                        s.deff = param.to_u16()
+                        return .Some(.Deff { font_id: s.deff })
+                    }
+                } else if kind == .UnicodeSkip {
+                    let v: i32 = if has_param { param } else { 1i32 }
+                    s.stack[top].uc_skip = std.num.clamp(v, 0i32, 65535i32).to_u16()
+                } else if kind == .Unicode {
+                    if has_param {
+                        let unit: u16 = decode_rtf_unicode_param(param, offset)?
+                        s.skip_ansi = s.stack[top].uc_skip
+                        if std.utf16.is_high_surrogate(unit) {
+                            if s.pending_high != 0u16 {
+                                s.pending_high = unit
+                                return .Some(.TextChar { ch: encode_utf8_char(0xFFFDu32) })
+                            }
+                            s.pending_high = unit
+                        } else if std.utf16.is_low_surrogate(unit) {
+                            if s.pending_high != 0u16 {
+                                let sc: u32 = std.utf16.surrogate_scalar(s.pending_high, unit)
+                                s.pending_high = 0u16
+                                return .Some(.TextChar { ch: encode_utf8_char(sc) })
+                            } else {
+                                return .Some(.TextChar { ch: encode_utf8_char(0xFFFDu32) })
+                            }
+                        } else {
+                            if s.pending_high != 0u16 {
+                                s.pending_high = 0u16
+                                s.has_deferred_tok = true
+                                s.deferred_tok = tok
+                                return .Some(.TextChar { ch: encode_utf8_char(0xFFFDu32) })
+                            }
+                            return .Some(.TextChar { ch: encode_utf8_char(unit.to_u32()) })
+                        }
+                    }
+                } else {
+                    match special_char_for_control(kind, s.opts) {
+                        .Some(ch) => {
+                            if s.pending_high != 0u16 {
+                                s.pending_high = 0u16
+                                s.has_deferred_tok = true
+                                s.deferred_tok = tok
+                                return .Some(.TextChar { ch: encode_utf8_char(0xFFFDu32) })
+                            }
+                            return .Some(.TextChar { ch: ch })
+                        },
+                        .None => {
+                            let cur_p: Painter = s.stack[top].painter
+                            let cur_para: Paragraph = s.stack[top].paragraph
+                            let def_f: u16 = if s.opts.default_font_size == RTF_PARSER_DEFAULT_FONT_SIZE { 0u16 } else { s.deff }
+                            apply_format_control_word(
+                                kind, has_param, param, offset,
+                                def_f, s.opts, mut cur_p, mut cur_para,
+                            )?
+                            if cur_p != s.stack[top].painter || cur_para != s.stack[top].paragraph {
+                                s.stack[top].painter = cur_p
+                                s.stack[top].paragraph = cur_para
+                                s.style_gen += 1u64
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Complete Owned Document Parser (`parse`, `parse_bytes`, `parse_with_options`)
+// ---------------------------------------------------------------------------
+
+priv fn flush_block(
+    mut doc: RtfDocument,
+    painter: Painter,
+    paragraph: Paragraph,
+    mut buf: std.bytes.Bytes,
+) fails { RtfError } {
+    if buf.is_empty() {
+        return
+    }
+    let text: str = bytes_to_str(buf.view_of(), 0u64)?
+    let n: u64 = doc.body.len()
+    if n > 0u64 {
+        let .Some(last) = doc.body.get_view(n - 1u64) else {
+            doc.body.push(StyleBlock { painter: painter, paragraph: paragraph, text: move text })
+            buf.clear()
+            return
+        }
+        if last.painter == painter && last.paragraph == paragraph {
+            let merged: str = last.text.clone()
+            merged.push(text)
+            let _ = std.Vec.replace(mut doc.body, n - 1u64, StyleBlock {
+                painter: painter,
+                paragraph: paragraph,
+                text: move merged,
+            }) catch {
+                std.NotFound { .. } => StyleBlock { painter: painter, paragraph: paragraph, text: "" },
+            }
+            buf.clear()
+            return
+        }
+    }
+    doc.body.push(StyleBlock {
+        painter: painter,
+        paragraph: paragraph,
+        text: move text,
+    })
+    buf.clear()
+}
+
+/// Parse a complete RTF 1.9.1 document from a UTF-8 `str` using default RTF 1.9.1 options.
+pub fn parse(src: str) -> RtfDocument fails { RtfError } {
+    let raw: [u8] = src
+    parse_with_options(raw, ParseOptions.default())?
+}
+
+/// Parse a complete RTF 1.9.1 document from raw bytes `[u8]` using default RTF 1.9.1 options.
+pub fn parse_bytes(data: [u8]) -> RtfDocument fails { RtfError } {
+    parse_with_options(data, ParseOptions.default())?
+}
+
+/// Parse a complete RTF 1.9.1 document with explicit `ParseOptions`, extracting
+/// `\fonttbl`, `\colortbl`, `\stylesheet`, `\info`, and coalesced body `StyleBlock`s.
+pub fn parse_with_options(data: [u8], opts: ParseOptions) -> RtfDocument fails { RtfError } {
+    let lex: RtfTokenIter = RtfTokenIter.new_trimmed(data)
+    if lex.is_done() {
+        fail RtfError.EmptyInput
+    }
+    let .Some(first) = lex.next(data)? else {
+        fail RtfError.EmptyInput
+    }
+    match first {
+        .OpeningBracket { .. } => {},
+        _ => fail RtfError.ExpectedOpenGroup { offset: 0u64 },
+    }
+
+    let doc: RtfDocument = RtfDocument.default()
+    let init: ParserState = ParserState.with_defaults(0u16, opts.default_font_size)
+    let stack: [ParserState; 64] = [init; 64]
+    let depth: u64 = 1u64
+    let lim_depth: u64 = if opts.max_depth < 64u64 { opts.max_depth } else { 64u64 }
+
+    let active_cp: CodePage = .Windows1252
+    let has_cpg: bool = false
+    let pending_high: u16 = 0u16
+    let skip_ansi: u16 = 0u16
+
+    let cur_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cur_painter: Painter = init.painter
+    let cur_para: Paragraph = init.paragraph
+    let has_buf_style: bool = false
+
+    let has_deferred: bool = false
+    let deferred: RtfToken = .OpeningBracket { offset: 0u64 }
+
+    loop {
+        let tok_opt: Option<RtfToken> = if has_deferred {
+            has_deferred = false
+            .Some(deferred)
+        } else {
+            lex.next(data)?
+        }
+        let .Some(tok) = tok_opt else {
+            if pending_high != 0u16 {
+                let top_s: ParserState = stack[if depth > 0u64 { depth - 1u64 } else { 0u64 }]
+                if has_buf_style && (cur_painter != top_s.painter || cur_para != top_s.paragraph) {
+                    flush_block(mut doc, cur_painter, cur_para, mut cur_buf)?
+                }
+                cur_painter = top_s.painter
+                cur_para = top_s.paragraph
+                has_buf_style = true
+                push_utf8_scalar(mut cur_buf, 0xFFFDu32)
+                pending_high = 0u16
+            }
+            if depth != 0u64 {
+                fail RtfError.UnbalancedGroups { offset: lex.position() }
+            }
+            break
+        }
+
+        match tok {
+            .OpeningBracket { offset } => {
+                if pending_high != 0u16 {
+                    let top_s: ParserState = stack[depth - 1u64]
+                    if has_buf_style && (cur_painter != top_s.painter || cur_para != top_s.paragraph) {
+                        flush_block(mut doc, cur_painter, cur_para, mut cur_buf)?
+                    }
+                    cur_painter = top_s.painter
+                    cur_para = top_s.paragraph
+                    has_buf_style = true
+                    push_utf8_scalar(mut cur_buf, 0xFFFDu32)
+                    pending_high = 0u16
+                }
+                if depth == 0u64 {
+                    fail RtfError.UnbalancedGroups { offset: offset }
+                }
+                if depth >= lim_depth {
+                    fail RtfError.GroupDepthExceeded { offset: offset, limit: opts.max_depth }
+                }
+                let .Some(first_in) = lex.next(data)? else {
+                    fail RtfError.UnbalancedGroups { offset: lex.position() }
+                }
+                match first_in {
+                    .PlainText { span } => {
+                        if is_all_ascii_ws(span.slice(data)) {
+                            let saved: RtfTokenIter = lex
+                            let peek: Option<RtfToken> = lex.next(data)?
+                            match peek {
+                                .Some(pt) => match pt {
+                                    .IgnorableDestination { .. } => {
+                                        first_in = pt
+                                    },
+                                    .ControlWord { kind, .. } => {
+                                        if kind == .FontTable || kind == .ColorTable || kind == .StyleSheet
+                                            || kind == .Info
+                                            || (opts.skip_known_destinations && is_known_ignorable_destination(kind)) {
+                                            first_in = pt
+                                        } else {
+                                            lex = saved
+                                        }
+                                    },
+                                    _ => { lex = saved },
+                                },
+                                .None => { lex = saved },
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                match first_in {
+                    .IgnorableDestination { .. } => {
+                        lex.skip_group(data)?
+                    },
+                    .ClosingBracket { .. } => {},
+                    .ControlWord { kind, .. } => {
+                        if kind == .FontTable {
+                            let ft: Vec<FontEntry> = []
+                            parse_font_table(mut lex, data, active_cp, mut ft)?
+                            doc.header.font_table = move ft
+                        } else if kind == .ColorTable {
+                            let ct: Vec<Color> = []
+                            parse_color_table(mut lex, data, mut ct)?
+                            doc.header.color_table = move ct
+                        } else if kind == .StyleSheet {
+                            let ss: Vec<StyleEntry> = []
+                            parse_stylesheet(mut lex, data, active_cp, doc.header.deff, opts, mut ss)?
+                            doc.header.stylesheet = move ss
+                        } else if kind == .Info {
+                            let inf: DocumentInfo = DocumentInfo.default()
+                            parse_info_group(mut lex, data, active_cp, mut inf)?
+                            doc.header.info = move inf
+                        } else if opts.skip_known_destinations && is_known_ignorable_destination(kind) {
+                            lex.skip_group(data)?
+                        } else {
+                            stack[depth] = stack[depth - 1u64]
+                            depth += 1u64
+                            has_deferred = true
+                            deferred = first_in
+                        }
+                    },
+                    _ => {
+                        stack[depth] = stack[depth - 1u64]
+                        depth += 1u64
+                        has_deferred = true
+                        deferred = first_in
+                    },
+                }
+            },
+            .ClosingBracket { offset } => {
+                if pending_high != 0u16 {
+                    let top_s: ParserState = stack[depth - 1u64]
+                    if has_buf_style && (cur_painter != top_s.painter || cur_para != top_s.paragraph) {
+                        flush_block(mut doc, cur_painter, cur_para, mut cur_buf)?
+                    }
+                    cur_painter = top_s.painter
+                    cur_para = top_s.paragraph
+                    has_buf_style = true
+                    push_utf8_scalar(mut cur_buf, 0xFFFDu32)
+                    pending_high = 0u16
+                }
+                if depth == 0u64 {
+                    fail RtfError.UnbalancedGroups { offset: offset }
+                }
+                depth -= 1u64
+                if depth == 0u64 {
+                    let rem: Option<RtfToken> = lex.next(data)?
+                    if rem.is_some() {
+                        fail RtfError.ExpectedCloseGroup { offset: lex.position() }
+                    }
+                    break
+                }
+            },
+            .IgnorableDestination { .. } => {
+                lex.skip_group(data)?
+                depth -= 1u64
+            },
+            .CRLF { .. } => {
+                let top_s: ParserState = stack[depth - 1u64]
+                if has_buf_style && (cur_painter != top_s.painter || cur_para != top_s.paragraph) {
+                    flush_block(mut doc, cur_painter, cur_para, mut cur_buf)?
+                }
+                cur_painter = top_s.painter
+                cur_para = top_s.paragraph
+                has_buf_style = true
+                if pending_high != 0u16 {
+                    push_utf8_scalar(mut cur_buf, 0xFFFDu32)
+                    pending_high = 0u16
+                }
+                cur_buf.push_byte(10u8)
+            },
+            .PlainText { span } => {
+                let raw: [u8] = span.slice(data)
+                let st: u64 = 0u64
+                let n: u64 = raw.len()
+                if opts.skip_plain_unicode_fallbacks {
+                    while st < n && skip_ansi > 0u16 {
+                        st += 1u64
+                        skip_ansi -= 1u16
+                    }
+                }
+                if st < n {
+                    let top_s: ParserState = stack[depth - 1u64]
+                    if has_buf_style && (cur_painter != top_s.painter || cur_para != top_s.paragraph) {
+                        flush_block(mut doc, cur_painter, cur_para, mut cur_buf)?
+                    }
+                    cur_painter = top_s.painter
+                    cur_para = top_s.paragraph
+                    has_buf_style = true
+                    if pending_high != 0u16 {
+                        push_utf8_scalar(mut cur_buf, 0xFFFDu32)
+                        pending_high = 0u16
+                    }
+                    cur_buf.push_bytes(raw[st..n])
+                }
+            },
+            .HexByte { byte, .. } => {
+                if skip_ansi > 0u16 {
+                    skip_ansi -= 1u16
+                } else {
+                    let top_s: ParserState = stack[depth - 1u64]
+                    if has_buf_style && (cur_painter != top_s.painter || cur_para != top_s.paragraph) {
+                        flush_block(mut doc, cur_painter, cur_para, mut cur_buf)?
+                    }
+                    cur_painter = top_s.painter
+                    cur_para = top_s.paragraph
+                    has_buf_style = true
+                    if pending_high != 0u16 {
+                        push_utf8_scalar(mut cur_buf, 0xFFFDu32)
+                        pending_high = 0u16
+                    }
+                    let cp_used: CodePage = if opts.raw_latin1_hex { .Latin1 } else { active_cp }
+                    push_utf8_scalar(mut cur_buf, decode_codepage_byte(cp_used, byte))
+                }
+            },
+            .EscapedChar { byte, .. } => {
+                if opts.skip_plain_unicode_fallbacks && skip_ansi > 0u16 {
+                    skip_ansi -= 1u16
+                } else {
+                    let top_s: ParserState = stack[depth - 1u64]
+                    if has_buf_style && (cur_painter != top_s.painter || cur_para != top_s.paragraph) {
+                        flush_block(mut doc, cur_painter, cur_para, mut cur_buf)?
+                    }
+                    cur_painter = top_s.painter
+                    cur_para = top_s.paragraph
+                    has_buf_style = true
+                    if pending_high != 0u16 {
+                        push_utf8_scalar(mut cur_buf, 0xFFFDu32)
+                        pending_high = 0u16
+                    }
+                    cur_buf.push_byte(byte)
+                }
+            },
+            .NonBreakingSpace { .. } => {
+                let top_s: ParserState = stack[depth - 1u64]
+                if has_buf_style && (cur_painter != top_s.painter || cur_para != top_s.paragraph) {
+                    flush_block(mut doc, cur_painter, cur_para, mut cur_buf)?
+                }
+                cur_painter = top_s.painter
+                cur_para = top_s.paragraph
+                has_buf_style = true
+                if pending_high != 0u16 {
+                    push_utf8_scalar(mut cur_buf, 0xFFFDu32)
+                    pending_high = 0u16
+                }
+                push_utf8_scalar(mut cur_buf, 0x00A0u32)
+            },
+            .NonBreakingHyphen { .. } => {
+                let top_s: ParserState = stack[depth - 1u64]
+                if has_buf_style && (cur_painter != top_s.painter || cur_para != top_s.paragraph) {
+                    flush_block(mut doc, cur_painter, cur_para, mut cur_buf)?
+                }
+                cur_painter = top_s.painter
+                cur_para = top_s.paragraph
+                has_buf_style = true
+                if pending_high != 0u16 {
+                    push_utf8_scalar(mut cur_buf, 0xFFFDu32)
+                    pending_high = 0u16
+                }
+                push_utf8_scalar(mut cur_buf, 0x2011u32)
+            },
+            .OptionalHyphen { .. } => {
+                let top_s: ParserState = stack[depth - 1u64]
+                if has_buf_style && (cur_painter != top_s.painter || cur_para != top_s.paragraph) {
+                    flush_block(mut doc, cur_painter, cur_para, mut cur_buf)?
+                }
+                cur_painter = top_s.painter
+                cur_para = top_s.paragraph
+                has_buf_style = true
+                if pending_high != 0u16 {
+                    push_utf8_scalar(mut cur_buf, 0xFFFDu32)
+                    pending_high = 0u16
+                }
+                push_utf8_scalar(mut cur_buf, 0x00ADu32)
+            },
+            .ControlSymbol { .. } => {},
+            .ControlWord { kind, has_param, param, offset, .. } => {
+                let top: u64 = depth - 1u64
+                if kind == .Rtf {
+                    if has_param && param >= 0i32 && param <= 65535i32 {
+                        doc.header.version = param.to_u16()
+                    }
+                } else if kind == .Bin {
+                    if has_param && param > 0i32 {
+                        lex.skip_binary(param.to_u64())
+                    }
+                } else if kind == .Ansi {
+                    doc.header.charset = .Ansi
+                    if !has_cpg { active_cp = .Windows1252 }
+                } else if kind == .Mac {
+                    doc.header.charset = .Mac
+                    if !has_cpg { active_cp = .MacRoman }
+                } else if kind == .Pc {
+                    doc.header.charset = .Pc
+                    if !has_cpg { active_cp = .Cp437 }
+                } else if kind == .Pca {
+                    doc.header.charset = .Pca
+                    if !has_cpg { active_cp = .Cp850 }
+                } else if kind == .AnsiCpg {
+                    let v: i32 = if has_param { param } else { 0i32 }
+                    if v < 0i32 || v > 65535i32 {
+                        fail RtfError.InvalidParameter { offset: offset }
+                    }
+                    let cpg: u16 = v.to_u16()
+                    doc.header.ansicpg = .Some(cpg)
+                    has_cpg = true
+                    active_cp = CodePage.from_ansicpg(cpg)
+                } else if kind == .Deff {
+                    if has_param && param >= 0i32 && param <= 65535i32 {
+                        doc.header.deff = param.to_u16()
+                    }
+                } else if kind == .UnicodeSkip {
+                    let v: i32 = if has_param { param } else { 1i32 }
+                    stack[top].uc_skip = std.num.clamp(v, 0i32, 65535i32).to_u16()
+                } else if kind == .Unicode {
+                    if has_param {
+                        let unit: u16 = decode_rtf_unicode_param(param, offset)?
+                        skip_ansi = stack[top].uc_skip
+                        if std.utf16.is_high_surrogate(unit) {
+                            if pending_high != 0u16 {
+                                let top_s: ParserState = stack[top]
+                                if has_buf_style && (cur_painter != top_s.painter || cur_para != top_s.paragraph) {
+                                    flush_block(mut doc, cur_painter, cur_para, mut cur_buf)?
+                                }
+                                cur_painter = top_s.painter
+                                cur_para = top_s.paragraph
+                                has_buf_style = true
+                                push_utf8_scalar(mut cur_buf, 0xFFFDu32)
+                            }
+                            pending_high = unit
+                        } else if std.utf16.is_low_surrogate(unit) {
+                            let top_s: ParserState = stack[top]
+                            if has_buf_style && (cur_painter != top_s.painter || cur_para != top_s.paragraph) {
+                                flush_block(mut doc, cur_painter, cur_para, mut cur_buf)?
+                            }
+                            cur_painter = top_s.painter
+                            cur_para = top_s.paragraph
+                            has_buf_style = true
+                            if pending_high != 0u16 {
+                                let sc: u32 = std.utf16.surrogate_scalar(pending_high, unit)
+                                push_utf8_scalar(mut cur_buf, sc)
+                                pending_high = 0u16
+                            } else {
+                                push_utf8_scalar(mut cur_buf, 0xFFFDu32)
+                            }
+                        } else {
+                            let top_s: ParserState = stack[top]
+                            if has_buf_style && (cur_painter != top_s.painter || cur_para != top_s.paragraph) {
+                                flush_block(mut doc, cur_painter, cur_para, mut cur_buf)?
+                            }
+                            cur_painter = top_s.painter
+                            cur_para = top_s.paragraph
+                            has_buf_style = true
+                            if pending_high != 0u16 {
+                                push_utf8_scalar(mut cur_buf, 0xFFFDu32)
+                                pending_high = 0u16
+                            }
+                            push_utf8_scalar(mut cur_buf, unit.to_u32())
+                        }
+                    }
+                } else {
+                    match special_char_for_control(kind, opts) {
+                        .Some(ch) => {
+                            let top_s: ParserState = stack[top]
+                            if has_buf_style && (cur_painter != top_s.painter || cur_para != top_s.paragraph) {
+                                flush_block(mut doc, cur_painter, cur_para, mut cur_buf)?
+                            }
+                            cur_painter = top_s.painter
+                            cur_para = top_s.paragraph
+                            has_buf_style = true
+                            if pending_high != 0u16 {
+                                push_utf8_scalar(mut cur_buf, 0xFFFDu32)
+                                pending_high = 0u16
+                            }
+                            push_utf8_char(mut cur_buf, ch)
+                        },
+                        .None => {
+                            let p_val: Painter = stack[top].painter
+                            let para_val: Paragraph = stack[top].paragraph
+                            let def_f: u16 = if opts.default_font_size == RTF_PARSER_DEFAULT_FONT_SIZE { 0u16 } else { doc.header.deff }
+                            apply_format_control_word(
+                                kind, has_param, param, offset,
+                                def_f, opts, mut p_val, mut para_val,
+                            )?
+                            stack[top].painter = p_val
+                            stack[top].paragraph = para_val
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    flush_block(mut doc, cur_painter, cur_para, mut cur_buf)?
+    doc
+}
+
+// ---------------------------------------------------------------------------
+// 1-Pass Direct Plain-Text Extractors
+// ---------------------------------------------------------------------------
+
+/// Extract plain UTF-8 text from raw RTF bytes `rtf` directly into `out` in a single pass
+/// without building header tables or `StyleBlock` vectors. Returns bytes appended.
+pub fn extract_plain_text_into(rtf: [u8], mut out: std.bytes.Bytes) -> u64 fails { RtfError } {
+    let start_len: u64 = out.len()
+    let lex: RtfTokenIter = RtfTokenIter.new_trimmed(rtf)
+    if lex.is_done() {
+        fail RtfError.EmptyInput
+    }
+    let .Some(first) = lex.next(rtf)? else {
+        fail RtfError.EmptyInput
+    }
+    match first {
+        .OpeningBracket { .. } => {},
+        _ => fail RtfError.ExpectedOpenGroup { offset: 0u64 },
+    }
+
+    let uc_stack: [u16; 64] = [1u16; 64]
+    let depth: u64 = 1u64
+    let active_cp: CodePage = .Windows1252
+    let has_cpg: bool = false
+    let pending_high: u16 = 0u16
+    let skip_ansi: u16 = 0u16
+    let opts: ParseOptions = ParseOptions.default()
+    let has_deferred: bool = false
+    let deferred: RtfToken = .OpeningBracket { offset: 0u64 }
+
+    loop {
+        let tok_opt: Option<RtfToken> = if has_deferred {
+            has_deferred = false
+            .Some(deferred)
+        } else {
+            lex.next(rtf)?
+        }
+        let .Some(tok) = tok_opt else {
+            if pending_high != 0u16 {
+                push_utf8_scalar(mut out, 0xFFFDu32)
+            }
+            if depth != 0u64 {
+                fail RtfError.UnbalancedGroups { offset: lex.position() }
+            }
+            break
+        }
+
+        match tok {
+            .OpeningBracket { offset } => {
+                if pending_high != 0u16 {
+                    push_utf8_scalar(mut out, 0xFFFDu32)
+                    pending_high = 0u16
+                }
+                if depth == 0u64 {
+                    fail RtfError.UnbalancedGroups { offset: offset }
+                }
+                if depth >= MAX_GROUP_DEPTH {
+                    fail RtfError.GroupDepthExceeded { offset: offset, limit: MAX_GROUP_DEPTH }
+                }
+                let .Some(first_in) = lex.next(rtf)? else {
+                    fail RtfError.UnbalancedGroups { offset: lex.position() }
+                }
+                match first_in {
+                    .PlainText { span } => {
+                        if is_all_ascii_ws(span.slice(rtf)) {
+                            let saved: RtfTokenIter = lex
+                            let peek: Option<RtfToken> = lex.next(rtf)?
+                            match peek {
+                                .Some(pt) => match pt {
+                                    .IgnorableDestination { .. } => {
+                                        first_in = pt
+                                    },
+                                    .ControlWord { kind, .. } => {
+                                        if kind == .FontTable || kind == .ColorTable || kind == .StyleSheet
+                                            || kind == .Info || is_known_ignorable_destination(kind) {
+                                            first_in = pt
+                                        } else {
+                                            lex = saved
+                                        }
+                                    },
+                                    _ => { lex = saved },
+                                },
+                                .None => { lex = saved },
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                match first_in {
+                    .IgnorableDestination { .. } => {
+                        lex.skip_group(rtf)?
+                    },
+                    .ClosingBracket { .. } => {},
+                    .ControlWord { kind, .. } => {
+                        if kind == .FontTable || kind == .ColorTable || kind == .StyleSheet
+                            || kind == .Info || is_known_ignorable_destination(kind) {
+                            lex.skip_group(rtf)?
+                        } else {
+                            uc_stack[depth] = uc_stack[depth - 1u64]
+                            depth += 1u64
+                            has_deferred = true
+                            deferred = first_in
+                        }
+                    },
+                    _ => {
+                        uc_stack[depth] = uc_stack[depth - 1u64]
+                        depth += 1u64
+                        has_deferred = true
+                        deferred = first_in
+                    },
+                }
+            },
+            .ClosingBracket { offset } => {
+                if pending_high != 0u16 {
+                    push_utf8_scalar(mut out, 0xFFFDu32)
+                    pending_high = 0u16
+                }
+                if depth == 0u64 {
+                    fail RtfError.UnbalancedGroups { offset: offset }
+                }
+                depth -= 1u64
+                if depth == 0u64 {
+                    let rem: Option<RtfToken> = lex.next(rtf)?
+                    if rem.is_some() {
+                        fail RtfError.ExpectedCloseGroup { offset: lex.position() }
+                    }
+                    break
+                }
+            },
+            .IgnorableDestination { .. } => {
+                lex.skip_group(rtf)?
+                depth -= 1u64
+            },
+            .CRLF { .. } => {
+                if pending_high != 0u16 {
+                    push_utf8_scalar(mut out, 0xFFFDu32)
+                    pending_high = 0u16
+                }
+                out.push_byte(10u8)
+            },
+            .PlainText { span } => {
+                let raw: [u8] = span.slice(rtf)
+                let st: u64 = 0u64
+                let n: u64 = raw.len()
+                while st < n && skip_ansi > 0u16 {
+                    st += 1u64
+                    skip_ansi -= 1u16
+                }
+                if st < n {
+                    if pending_high != 0u16 {
+                        push_utf8_scalar(mut out, 0xFFFDu32)
+                        pending_high = 0u16
+                    }
+                    out.push_bytes(raw[st..n])
+                }
+            },
+            .HexByte { byte, .. } => {
+                if skip_ansi > 0u16 {
+                    skip_ansi -= 1u16
+                } else {
+                    if pending_high != 0u16 {
+                        push_utf8_scalar(mut out, 0xFFFDu32)
+                        pending_high = 0u16
+                    }
+                    push_utf8_scalar(mut out, decode_codepage_byte(active_cp, byte))
+                }
+            },
+            .EscapedChar { byte, .. } => {
+                if skip_ansi > 0u16 {
+                    skip_ansi -= 1u16
+                } else {
+                    if pending_high != 0u16 {
+                        push_utf8_scalar(mut out, 0xFFFDu32)
+                        pending_high = 0u16
+                    }
+                    out.push_byte(byte)
+                }
+            },
+            .NonBreakingSpace { .. } => {
+                if pending_high != 0u16 {
+                    push_utf8_scalar(mut out, 0xFFFDu32)
+                    pending_high = 0u16
+                }
+                push_utf8_scalar(mut out, 0x00A0u32)
+            },
+            .NonBreakingHyphen { .. } => {
+                if pending_high != 0u16 {
+                    push_utf8_scalar(mut out, 0xFFFDu32)
+                    pending_high = 0u16
+                }
+                push_utf8_scalar(mut out, 0x2011u32)
+            },
+            .OptionalHyphen { .. } => {
+                if pending_high != 0u16 {
+                    push_utf8_scalar(mut out, 0xFFFDu32)
+                    pending_high = 0u16
+                }
+                push_utf8_scalar(mut out, 0x00ADu32)
+            },
+            .ControlSymbol { .. } => {},
+            .ControlWord { kind, has_param, param, offset, .. } => {
+                let top: u64 = depth - 1u64
+                if kind == .Bin {
+                    if has_param && param > 0i32 {
+                        lex.skip_binary(param.to_u64())
+                    }
+                } else if kind == .Ansi {
+                    if !has_cpg { active_cp = .Windows1252 }
+                } else if kind == .Mac {
+                    if !has_cpg { active_cp = .MacRoman }
+                } else if kind == .Pc {
+                    if !has_cpg { active_cp = .Cp437 }
+                } else if kind == .Pca {
+                    if !has_cpg { active_cp = .Cp850 }
+                } else if kind == .AnsiCpg {
+                    let v: i32 = if has_param { param } else { 0i32 }
+                    if v < 0i32 || v > 65535i32 {
+                        fail RtfError.InvalidParameter { offset: offset }
+                    }
+                    has_cpg = true
+                    active_cp = CodePage.from_ansicpg(v.to_u16())
+                } else if kind == .UnicodeSkip {
+                    let v: i32 = if has_param { param } else { 1i32 }
+                    uc_stack[top] = std.num.clamp(v, 0i32, 65535i32).to_u16()
+                } else if kind == .Unicode {
+                    if has_param {
+                        let unit: u16 = decode_rtf_unicode_param(param, offset)?
+                        skip_ansi = uc_stack[top]
+                        if std.utf16.is_high_surrogate(unit) {
+                            if pending_high != 0u16 {
+                                push_utf8_scalar(mut out, 0xFFFDu32)
+                            }
+                            pending_high = unit
+                        } else if std.utf16.is_low_surrogate(unit) {
+                            if pending_high != 0u16 {
+                                push_utf8_scalar(mut out, std.utf16.surrogate_scalar(pending_high, unit))
+                                pending_high = 0u16
+                            } else {
+                                push_utf8_scalar(mut out, 0xFFFDu32)
+                            }
+                        } else {
+                            if pending_high != 0u16 {
+                                push_utf8_scalar(mut out, 0xFFFDu32)
+                                pending_high = 0u16
+                            }
+                            push_utf8_scalar(mut out, unit.to_u32())
+                        }
+                    }
+                } else {
+                    match special_char_for_control(kind, opts) {
+                        .Some(ch) => {
+                            if pending_high != 0u16 {
+                                push_utf8_scalar(mut out, 0xFFFDu32)
+                                pending_high = 0u16
+                            }
+                            push_utf8_char(mut out, ch)
+                        },
+                        .None => {},
+                    }
+                }
+            },
+        }
+    }
+    out.len() - start_len
+}
+
+/// Extract plain UTF-8 text from an RTF string in a single pass.
+pub fn extract_plain_text(src: str) -> str fails { RtfError } {
+    let raw: [u8] = src
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() / 2u64)
+    let _ = extract_plain_text_into(raw, mut out)?
+    bytes_to_str(out.view_of(), 0u64)?
+}
+
+/// Zero-allocation 1-pass plain-text extraction into a caller-provided mutable byte slice.
+/// Returns the number of UTF-8 bytes written into `out`.
+pub fn extract_plain_text_to_slice(rtf: [u8], mut out: [u8]) -> u64 fails { RtfError } {
+    let stream: RtfDocStream = RtfDocStream.new(rtf)
+    let w: u64 = 0u64
+    let cap: u64 = out.len()
+    loop {
+        let .Some(ev) = stream.next(rtf)? else { break }
+        match ev {
+            .TextSpan { span } => {
+                let raw: [u8] = span.slice(rtf)
+                let n: u64 = raw.len()
+                if w + n > cap {
+                    fail RtfError.BufferTooSmall { needed: w + n, capacity: cap }
+                }
+                let i: u64 = 0u64
+                while i < n {
+                    out[w + i] = raw[i]
+                    i += 1u64
+                }
+                w += n
+            },
+            .TextChar { ch } => {
+                w = write_utf8_char_slice(ch, mut out, w)?
+            },
+            _ => {},
+        }
+    }
+    w
+}

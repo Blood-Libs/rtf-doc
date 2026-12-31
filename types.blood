@@ -1,0 +1,506 @@
+/// Microsoft RTF 1.9.1 document model types: header tables (`\fonttbl`, `\colortbl`,
+/// `\stylesheet`, `\info`), graphic state (`Painter`), paragraph formatting (`Paragraph`),
+/// coalesced `StyleBlock`s, `RtfDocument`, and parser configuration (`ParseOptions`).
+namespace rtf_doc
+
+// ---------------------------------------------------------------------------
+// Character Set & Font Family
+// ---------------------------------------------------------------------------
+
+/// Top-level document character set declared in the RTF header.
+@derive(Copy, Eq, Show)
+pub enum CharacterSet {
+    /// `\ansi` (Windows ANSI; default).
+    Ansi,
+    /// `\mac` (Apple Macintosh Roman).
+    Mac,
+    /// `\pc` (IBM PC code page 437).
+    Pc,
+    /// `\pca` (IBM PC code page 850).
+    Pca,
+}
+
+/// Default `CodePage` implied by a `CharacterSet` when `\ansicpgN` is absent.
+@inline
+pub fn CharacterSet.default_codepage(cs: CharacterSet) -> CodePage {
+    match cs {
+        .Ansi => .Windows1252,
+        .Mac => .MacRoman,
+        .Pc => .Cp437,
+        .Pca => .Cp850,
+    }
+}
+
+/// Numeric discriminant matching `rtf-parser` order (`Ansi=0, Mac=1, Pc=2, Pca=3`).
+@inline
+pub fn CharacterSet.code(cs: CharacterSet) -> u8 {
+    match cs {
+        .Ansi => 0u8,
+        .Mac => 1u8,
+        .Pc => 2u8,
+        .Pca => 3u8,
+    }
+}
+
+/// Font family classification inside `\fonttbl`.
+@derive(Copy, Eq, Show)
+pub enum FontFamily {
+    /// `\fnil` — unknown or default font family.
+    Nil,
+    /// `\froman` — proportionally spaced serif fonts (Times, Georgia).
+    Roman,
+    /// `\fswiss` — proportionally spaced sans-serif fonts (Helvetica, Arial).
+    Swiss,
+    /// `\fmodern` — fixed-pitch monospace fonts (Courier, Consolas).
+    Modern,
+    /// `\fscript` — script / cursive fonts.
+    Script,
+    /// `\fdecor` — decorative fonts.
+    Decor,
+    /// `\ftech` — technical, symbol, and mathematical fonts.
+    Tech,
+    /// `\fbidi` — bidirectional (Arabic / Hebrew) fonts.
+    Bidi,
+}
+
+/// Canonical RTF control word name (without leading `\`) for a `FontFamily`.
+@inline
+pub fn FontFamily.as_rtf_word(f: FontFamily) -> str {
+    match f {
+        .Nil => "fnil",
+        .Roman => "froman",
+        .Swiss => "fswiss",
+        .Modern => "fmodern",
+        .Script => "fscript",
+        .Decor => "fdecor",
+        .Tech => "ftech",
+        .Bidi => "fbidi",
+    }
+}
+
+/// Numeric discriminant (`Nil=0, Roman=1, Swiss=2, Modern=3, Script=4, Decor=5, Tech=6, Bidi=7`).
+@inline
+pub fn FontFamily.code(f: FontFamily) -> u8 {
+    match f {
+        .Nil => 0u8,
+        .Roman => 1u8,
+        .Swiss => 2u8,
+        .Modern => 3u8,
+        .Script => 4u8,
+        .Decor => 5u8,
+        .Tech => 6u8,
+        .Bidi => 7u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paragraph Formatting
+// ---------------------------------------------------------------------------
+
+/// Horizontal paragraph alignment (`\ql`, `\qr`, `\qc`, `\qj`).
+@derive(Copy, Eq, Show)
+pub enum Alignment {
+    Left,
+    Right,
+    Center,
+    Justify,
+}
+
+/// Numeric discriminant (`Left=0, Right=1, Center=2, Justify=3`).
+@inline
+pub fn Alignment.code(a: Alignment) -> u8 {
+    match a {
+        .Left => 0u8,
+        .Right => 1u8,
+        .Center => 2u8,
+        .Justify => 3u8,
+    }
+}
+
+/// Line spacing mode (`\slN`).
+@derive(Copy, Eq, Show)
+pub enum SpaceBetweenLine {
+    Auto,
+    Value { twips: i32 },
+    Invalid,
+}
+
+/// Convert an RTF `\slN` parameter to `SpaceBetweenLine` (per RTF 1.9.1 & `rtf-parser`).
+@inline
+pub fn SpaceBetweenLine.from_sl(value: i32) -> SpaceBetweenLine {
+    if value == 1000i32 {
+        .Auto
+    } else if value < 0i32 {
+        let abs_v: i32 = if value == -2147483648i32 { 2147483647i32 } else { -value }
+        .Value { twips: abs_v }
+    } else {
+        .Value { twips: value }
+    }
+}
+
+/// Vertical paragraph spacing (`\sb`, `\sa`, `\sl`, `\slmult`).
+@derive(Copy, Eq, Show)
+pub struct Spacing {
+    pub before: i32,
+    pub after: i32,
+    pub between_line: SpaceBetweenLine,
+    pub line_multiplier: i32,
+}
+
+/// Default zero/auto paragraph spacing.
+pub fn Spacing.default() -> Spacing {
+    Spacing {
+        before: 0i32,
+        after: 0i32,
+        between_line: .Auto,
+        line_multiplier: 0i32,
+    }
+}
+
+/// Paragraph indentation in twips (`\li`, `\ri`, `\fi`).
+@derive(Copy, Eq, Show)
+pub struct Indentation {
+    pub left: i32,
+    pub right: i32,
+    pub first_line: i32,
+}
+
+/// Default zero indentation.
+pub fn Indentation.default() -> Indentation {
+    Indentation { left: 0i32, right: 0i32, first_line: 0i32 }
+}
+
+/// Paragraph layout state reset by `\pard`.
+@derive(Copy, Eq, Show)
+pub struct Paragraph {
+    pub alignment: Alignment,
+    pub spacing: Spacing,
+    pub indent: Indentation,
+    pub tab_width: i32,
+    pub style_ref: u16,
+}
+
+/// Default paragraph formatting (`\pard`).
+pub fn Paragraph.default() -> Paragraph {
+    Paragraph {
+        alignment: .Left,
+        spacing: Spacing.default(),
+        indent: Indentation.default(),
+        tab_width: 0i32,
+        style_ref: 0u16,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Character Formatting (`Painter`)
+// ---------------------------------------------------------------------------
+
+/// Character graphic state pushed/popped on `{` / `}` group boundaries and reset by `\plain`.
+@derive(Copy, Eq, Show)
+pub struct Painter {
+    pub font_ref: u16,
+    pub font_size: u16,
+    pub color_ref: u16,
+    pub highlight_ref: u16,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub superscript: bool,
+    pub subscript: bool,
+    pub smallcaps: bool,
+}
+
+/// Default RTF 1.9.1 `Painter` (`font_size = 24` half-points = 12 pt).
+pub fn Painter.default() -> Painter {
+    Painter.with_defaults(0u16, DEFAULT_FONT_SIZE)
+}
+
+/// Construct a default `Painter` with custom default font id and font size.
+@inline
+pub fn Painter.with_defaults(default_font: u16, default_font_size: u16) -> Painter {
+    Painter {
+        font_ref: default_font,
+        font_size: default_font_size,
+        color_ref: 0u16,
+        highlight_ref: 0u16,
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+        superscript: false,
+        subscript: false,
+        smallcaps: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header Tables (`\fonttbl`, `\colortbl`, `\stylesheet`, `\info`)
+// ---------------------------------------------------------------------------
+
+/// Entry in the RTF `\fonttbl` font table.
+@derive(Eq, Show)
+pub struct FontEntry {
+    pub id: u16,
+    pub family: FontFamily,
+    pub charset: u8,
+    pub name: str,
+}
+
+/// RGB entry in the RTF `\colortbl` color table (`is_auto = true` for empty `;` auto color).
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
+    pub is_auto: bool,
+}
+
+/// Auto/default color entry (`;` with no `\red/\green/\blue`).
+pub fn Color.auto() -> Color {
+    Color { red: 0u8, green: 0u8, blue: 0u8, is_auto: true }
+}
+
+/// Concrete RGB color entry.
+@inline
+pub fn Color.rgb(red: u8, green: u8, blue: u8) -> Color {
+    Color { red: red, green: green, blue: blue, is_auto: false }
+}
+
+/// Entry in the RTF `\stylesheet` table.
+@derive(Eq, Show)
+pub struct StyleEntry {
+    pub id: u16,
+    pub is_character_style: bool,
+    pub name: str,
+    pub painter: Painter,
+    pub paragraph: Paragraph,
+}
+
+/// Timestamp inside `\info` (`\creatim`, `\revtim`).
+@derive(Copy, Eq, Show)
+pub struct RtfDateTime {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+}
+
+/// Default zeroed timestamp.
+pub fn RtfDateTime.default() -> RtfDateTime {
+    RtfDateTime { year: 0u16, month: 0u8, day: 0u8, hour: 0u8, minute: 0u8 }
+}
+
+/// Document metadata extracted from the `\info` group.
+@derive(Eq, Show)
+pub struct DocumentInfo {
+    pub title: str,
+    pub author: str,
+    pub subject: str,
+    pub keywords: str,
+    pub operator: str,
+    pub creatim: Option<RtfDateTime>,
+    pub revtim: Option<RtfDateTime>,
+}
+
+/// Empty `DocumentInfo`.
+pub fn DocumentInfo.default() -> DocumentInfo {
+    DocumentInfo {
+        title: "",
+        author: "",
+        subject: "",
+        keywords: "",
+        operator: "",
+        creatim: .None,
+        revtim: .None,
+    }
+}
+
+/// True iff all fields of `DocumentInfo` are empty / `None`.
+pub fn DocumentInfo.is_empty(info: DocumentInfo) -> bool {
+    info.title.is_empty()
+        && info.author.is_empty()
+        && info.subject.is_empty()
+        && info.keywords.is_empty()
+        && info.operator.is_empty()
+        && info.creatim.is_none()
+        && info.revtim.is_none()
+}
+
+/// Parsed RTF document header.
+@derive(Eq, Show)
+pub struct RtfHeader {
+    pub version: u16,
+    pub charset: CharacterSet,
+    pub ansicpg: Option<u16>,
+    pub deff: u16,
+    pub font_table: Vec<FontEntry>,
+    pub color_table: Vec<Color>,
+    pub stylesheet: Vec<StyleEntry>,
+    pub info: DocumentInfo,
+}
+
+/// Default empty `RtfHeader` (`\rtf1\ansi\deff0`).
+pub fn RtfHeader.default() -> RtfHeader {
+    RtfHeader {
+        version: 1u16,
+        charset: .Ansi,
+        ansicpg: .None,
+        deff: 0u16,
+        font_table: [],
+        color_table: [],
+        stylesheet: [],
+        info: DocumentInfo.default(),
+    }
+}
+
+/// Active `CodePage` determined by `ansicpg` (if present) or `charset`.
+pub fn RtfHeader.active_codepage(h: RtfHeader) -> CodePage {
+    match h.ansicpg {
+        .Some(cp) => CodePage.from_ansicpg(cp),
+        .None => h.charset.default_codepage(),
+    }
+}
+
+/// Look up a font entry by `\fN` identifier.
+pub fn RtfHeader.font_by_id(h: RtfHeader, id: u16) -> Option<view FontEntry> from { h } {
+    let i: u64 = 0u64
+    let n: u64 = h.font_table.len()
+    while i < n {
+        let .Some(f) = h.font_table.get_view(i) else { break }
+        if f.id == id {
+            return .Some(f)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Look up a color entry by `\cfN` / `\cbN` / `\highlightN` index.
+pub fn RtfHeader.color_at(h: RtfHeader, idx: u16) -> Option<Color> {
+    let i: u64 = idx.to_u64()
+    if i < h.color_table.len() {
+        .Some(h.color_table[i])
+    } else {
+        .None
+    }
+}
+
+/// Look up a stylesheet entry by `\sN` / `\csN` identifier.
+pub fn RtfHeader.style_by_id(h: RtfHeader, id: u16) -> Option<view StyleEntry> from { h } {
+    let i: u64 = 0u64
+    let n: u64 = h.stylesheet.len()
+    while i < n {
+        let .Some(st) = h.stylesheet.get_view(i) else { break }
+        if st.id == id {
+            return .Some(st)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Body StyleBlock & Document
+// ---------------------------------------------------------------------------
+
+/// Contiguous run of body text sharing identical `Painter` and `Paragraph` attributes.
+@derive(Eq, Show)
+pub struct StyleBlock {
+    pub painter: Painter,
+    pub paragraph: Paragraph,
+    pub text: str,
+}
+
+/// Complete parsed RTF document (`header` + coalesced `body` style blocks).
+@derive(Eq, Show)
+pub struct RtfDocument {
+    pub header: RtfHeader,
+    pub body: Vec<StyleBlock>,
+}
+
+/// Default empty `RtfDocument`.
+pub fn RtfDocument.default() -> RtfDocument {
+    RtfDocument {
+        header: RtfHeader.default(),
+        body: [],
+    }
+}
+
+/// Total UTF-8 byte length of the extracted plain text across all body style blocks.
+pub fn RtfDocument.plain_text_len(doc: RtfDocument) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = doc.body.len()
+    while i < n {
+        let .Some(blk) = doc.body.get_view(i) else { break }
+        total += blk.text.len()
+        i += 1u64
+    }
+    total
+}
+
+/// Concatenate the text of all body `StyleBlock`s into a single owned `str`.
+pub fn RtfDocument.to_plain_text(doc: RtfDocument) -> str {
+    let cap: u64 = doc.plain_text_len()
+    let out: str = std.text.with_capacity(cap)
+    let i: u64 = 0u64
+    let n: u64 = doc.body.len()
+    while i < n {
+        let .Some(blk) = doc.body.get_view(i) else { break }
+        out.push(blk.text)
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Parser Configuration (`ParseOptions`)
+// ---------------------------------------------------------------------------
+
+/// Options governing RTF parsing semantics and anti-DoS bounds.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Maximum `{ ... }` group nesting depth (default `64`).
+    pub max_depth: u64 = MAX_GROUP_DEPTH,
+    /// Default font size in half-points before `\fsN` or after `\plain` (RTF 1.9.1: `24`; `rtf-parser 0.5.0`: `12`).
+    pub default_font_size: u16 = DEFAULT_FONT_SIZE,
+    /// Emit `"\n"` when encountering `\par` (RTF 1.9.1: `true`; `rtf-parser 0.5.0`: `false`).
+    pub par_emits_newline: bool = true,
+    /// Decode `\'hh` using raw ISO-8859-1 instead of active Windows/Mac/PC codepage (`false` in RTF 1.9.1).
+    pub raw_latin1_hex: bool = false,
+    /// Track `\cbN`/`\highlightN` in `Painter.highlight_ref` (`true` in RTF 1.9.1; `false` in `rtf-parser 0.5.0` compat).
+    pub track_highlight: bool = true,
+    /// Skip known non-`\*` metadata/binary destinations (`\pict`, `\object`, `\header`, `\footer`, `\footnote`, etc.).
+    pub skip_known_destinations: bool = true,
+    /// When `true`, `\ucN` fallback skipping consumes both `\'hh` and plain-text bytes (RTF 1.9.1 spec).
+    /// When `false`, only `\'hh` escapes are consumed as fallbacks (matching `rtf-parser 0.5.0`).
+    pub skip_plain_unicode_fallbacks: bool = true,
+}
+
+/// Standard Microsoft RTF 1.9.1 parser options.
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions {
+        max_depth: MAX_GROUP_DEPTH,
+        default_font_size: DEFAULT_FONT_SIZE,
+        par_emits_newline: true,
+        raw_latin1_hex: false,
+        track_highlight: true,
+        skip_known_destinations: true,
+        skip_plain_unicode_fallbacks: true,
+    }
+}
+
+/// Compatibility preset matching upstream Rust `rtf-parser 0.5.0` body & painter semantics.
+pub fn ParseOptions.rtf_parser_compat() -> ParseOptions {
+    ParseOptions {
+        max_depth: MAX_GROUP_DEPTH,
+        default_font_size: RTF_PARSER_DEFAULT_FONT_SIZE,
+        par_emits_newline: false,
+        raw_latin1_hex: true,
+        track_highlight: false,
+        skip_known_destinations: false,
+        skip_plain_unicode_fallbacks: false,
+    }
+}

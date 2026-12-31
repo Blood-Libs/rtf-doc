@@ -1,0 +1,143 @@
+# `rtf_doc` — Pure Blood Microsoft RTF 1.9.1 Lexer, Parser, Plain-Text Extractor & Writer
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/rtf-doc@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Clean-room, zero-allocation streaming and full structured document toolkit for
+**Microsoft Rich Text Format (RTF) v1.9.1** in pure **Blood `v0.0.26`**, featuring
+behavioral parity with [`d0rianb/rtf-parser`](https://github.com/d0rianb/rtf-parser) (`0.5.0`)
+plus full RTF 1.9.1 codepage decoding, `\stylesheet` and `\info` parsing, 1-pass plain-text
+extraction, and a canonical `RtfWriter`.
+
+## Capabilities & Scope
+
+- **Zero-Allocation Streaming Lexer (`lexer.blood`):**
+  - 16-byte `@derive(Copy)` `RtfTokenIter` over `[u8]`, proven `@budget(max_heap_allocs: 0)`.
+  - SIMD-accelerated plain-text scanning (`std.bytes.find_stop_nibble`, zero false positives
+    across `\`, `{`, `}`, `\r`, `\n`) and SIMD group skipping (`std.bytes.find_byte3`).
+  - Complete RTF 1.9.1 lexical coverage: `{` / `}` groups, `\*` ignorable destinations,
+    escaped `CRLF` (`\\\n`/`\\\r`/`\\\r\n`) vs ignored bare CR/LF, signed control words
+    consuming exactly one optional space delimiter, `\\`/`\{`/`\}` escapes, `\~` NBSP,
+    `\_` non-breaking hyphen, `\-` optional hyphen, `\'hh` hex bytes, and `\binN` binary runs.
+- **Codepage & Unicode Decoder (`codepage.blood`):**
+  - Exact single-byte lookup tables for Windows-1252 (`\ansicpg1252`), Windows-1250
+    (`\ansicpg1250`), Windows-1251 (`\ansicpg1251`), IBM CP437 (`\pc`), IBM CP850 (`\pca`),
+    Apple Mac Roman (`\mac`), and raw Latin-1.
+  - Signed 16-bit `\uN` decoding with UTF-16 surrogate pair reassembly, `U+FFFD` replacement
+    for unpaired surrogates, and `\ucN` fallback character skipping.
+- **Header Tables, Graphic State & Document Model (`types.blood`, `header.blood`, `parser.blood`):**
+  - `RtfHeader`: `\rtfN`, charset (`\ansi`/`\mac`/`\pc`/`\pca`), `\ansicpgN`, `\deffN`,
+    `\fonttbl` (flat, grouped, multiline, nested `{\*\falt}`), `\colortbl` (auto color `;`
+    plus RGB entries), `\stylesheet` (`\sN` paragraph styles & `{\*\csN}` character styles),
+    and `\info` (`title`, `author`, `subject`, `keywords`, `operator`, `creatim`, `revtim`).
+  - Anti-DoS bounded graphic-state stack (`MAX_GROUP_DEPTH = 64`): `Painter` (`\b`/`\b0`,
+    `\i`/`\i0`, `\ul`/`\ulnone`, `\strike`, `\super`/`\sub`/`\nosupersub`, `\scaps`, `\fN`,
+    `\fsN`, `\cfN`, `\cbN`/`\highlightN`, `\plain`) and `Paragraph` (`\pard`,
+    `\ql`/`\qc`/`\qr`/`\qj`, `\sb`/`\sa`/`\sl`/`\slmult`, `\li`/`\ri`/`\fi`, `\pardeftabN`).
+  - Safe skipping of `\*` and non-body destinations (`\pict`, `\object`, `\header*`,
+    `\footer*`, `\footnote`, `\listtable`, `\listoverridetable`, `\rsidtbl`, `\revtbl`,
+    `\generator`, `\themedata`, `\colorschememapping`, `\latentstyles`, `\filetbl`).
+  - Three ergonomic APIs sharing the same core engine:
+    1. `parse` / `parse_bytes` / `parse_with_options` -> `RtfDocument` (`header` + coalesced `body: Vec<StyleBlock>` + `to_plain_text()`).
+    2. `RtfDocStream` -> zero-allocation streaming events (`Font`, `Color`, `TextSpan`, `TextChar`, `current_painter()`, `current_paragraph()`), proven `@budget(max_heap_allocs: 0)`.
+    3. `extract_plain_text` / `extract_plain_text_into` / `extract_plain_text_to_slice` -> 1-pass direct text extraction.
+- **Canonical RTF 1.9.1 Writer (`writer.blood`):**
+  - `RtfWriter` and `to_rtf` emit valid RTF 1.9.1 documents with automatic escaping of `\`,
+    `{`, `}`, `\par`, `\tab`, and Unicode `\uN?` (including surrogate pairs), round-tripping
+    cleanly through both `rtf_doc.parse` and upstream `rtf-parser 0.5.0`.
+
+## Installation
+
+Add `rtf_doc` to your `package.blood`:
+
+```blood
+Package {
+    name: "my_doc_app"
+    src: "."
+    deps: [
+        Dep { name: "rtf_doc", git: "https://github.com/Blood-Libs/rtf-doc", tag: "v0.1.0", caps: [] }
+    ]
+    caps: []
+}
+```
+
+## Quick Start
+
+### Parsing & Extracting Plain Text
+
+```blood
+let rtf: str = r"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fswiss\fcharset0 Helvetica;}}{\colortbl;\red0\green0\blue0;\red30\green64\blue175;}\pard\f0\fs24\cf1 Hello {\b\cf2 RTF} world\emdash caf\'e9!\par}"
+
+let doc: rtf_doc.RtfDocument = rtf_doc.parse(rtf)?
+let plain: str = doc.to_plain_text()
+// plain == "Hello RTF world—café!\n"
+
+// 1-pass direct plain-text extraction (skips header & style-block allocations):
+let fast_plain: str = rtf_doc.extract_plain_text(rtf)?
+```
+
+### Zero-Allocation Streaming (`@budget(max_heap_allocs: 0)`)
+
+```blood
+let stream: rtf_doc.RtfDocStream = rtf_doc.RtfDocStream.new(rtf_bytes)
+loop {
+    let .Some(ev) = stream.next(rtf_bytes)? else { break }
+    match ev {
+        .Font { id, family, name, .. } => {
+            let _ = (id, family, name.slice(rtf_bytes))
+        },
+        .TextSpan { span } => {
+            let p: rtf_doc.Painter = stream.current_painter()
+            let _ = (p.bold, p.font_size, span.slice(rtf_bytes))
+        },
+        .TextChar { ch } => {
+            let _ = ch
+        },
+        _ => {},
+    }
+}
+```
+
+### Writing Canonical RTF 1.9.1
+
+```blood
+let w: rtf_doc.RtfWriter = rtf_doc.RtfWriter.new()
+w.open_group()
+w.control_word_param("rtf", 1i32)
+w.control_word("ansi")
+w.control_word_param("ansicpg", 1252i32)
+w.control_word_param("deff", 0i32)
+w.write_text("Invoice #42\tCaf\u{00E9} {OK}\n")
+w.close_group()
+let emitted: str = w.to_str()?
+```
+
+## Coverage & Parity Matrix
+
+| Area | Feature | Status | Notes |
+|---|---|---|---|
+| Lexer | `RtfTokenIter` (`{`, `}`, `\*`, `CRLF`, control words, symbols, `\'hh`, `\binN`, plain text) | Complete | `@derive(Copy)`, SIMD nibble scan, `@budget(max_heap_allocs: 0)` |
+| Decoding | `\uN` signed 16-bit + `\ucN` fallback skip + UTF-16 surrogate pairs | Complete | Unpaired surrogates emit `U+FFFD` |
+| Codepages | CP1252, CP1250, CP1251, CP437 (`\pc`), CP850 (`\pca`), MacRoman (`\mac`), Latin-1 | Complete | Full 128-entry Unicode tables |
+| Header | `\fonttbl` (flat & grouped + nested `{\*\falt}`), `\colortbl` (auto `;` + RGB) | Complete | Parity with `rtf-parser 0.5.0` + full `\fcharset` |
+| Header | `\stylesheet` (`\sN` / `{\*\csN}`), `\info` (`title`, `author`, `subject`, `keywords`, `operator`, `creatim`, `revtim`) | Complete | Extends beyond `rtf-parser 0.5.0` |
+| Graphic State | `Painter` stack (`MAX_GROUP_DEPTH = 64`), `Paragraph` layout, `\plain`, `\pard` | Complete | Includes `\cbN`/`\highlightN` & `\nosupersub` |
+| Destinations | `\*` + `\pict`, `\object`, `\header*`, `\footer*`, `\footnote`, `\listtable`, `\rsidtbl`, `\generator`, `\themedata`, `\colorschememapping`, `\latentstyles` | Complete | Fast SIMD `skip_group` with `\binN` awareness |
+| Streaming & Text | `RtfDocStream`, `extract_plain_text`, `extract_plain_text_into`, `extract_plain_text_to_slice` | Complete | Zero-alloc streaming + 1-pass plain-text extraction |
+| Writer | `RtfWriter` & `to_rtf` canonical RTF 1.9.1 output | Complete | Round-trips through `rtf_doc` & `rtf-parser 0.5.0` |
+| Tables & Images | RTF table cell AST (`\trowd`/`\cell`/`\row`) and embedded `\pict` image decoding | Phase 2 | Table text extracts cleanly; `\pict` safely skipped |
+| Legacy CJK MBCS | Multi-byte double-byte ANSI codepages (Shift-JIS 932 / GBK 936 / Big5 950) | Phase 2 | `\uN` Unicode escapes handle all CJK scripts fully |
+
+## Verification
+
+```bash
+blood check
+blood lint
+blood test --engine vm
+blood test --engine native
+```
+
+## License
+
+MIT — see [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md).

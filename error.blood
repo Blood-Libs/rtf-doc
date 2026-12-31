@@ -1,0 +1,151 @@
+/// Core byte-span primitives, error diagnostics, and zero-allocation byte helpers
+/// for the `rtf_doc` Microsoft Rich Text Format (RTF 1.9.1) toolkit.
+namespace rtf_doc
+
+/// Default anti-DoS group nesting depth guard (`{ ... }`).
+pub const MAX_GROUP_DEPTH: u64 = 64u64
+
+/// Default RTF 1.9.1 font size in half-points (12 pt = 24 half-points).
+pub const DEFAULT_FONT_SIZE: u16 = 24u16
+
+/// Default `rtf-parser 0.5.0` compatibility font size (12).
+pub const RTF_PARSER_DEFAULT_FONT_SIZE: u16 = 12u16
+
+/// Half-open byte span `[start, end)` within a borrowed input slice `[u8]`.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Empty byte span at offset 0.
+pub const Span.EMPTY: Span = Span { start: 0u64, end: 0u64 }
+
+/// Construct a byte span `[start, end)`.
+@inline(always)
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start: start, end: end }
+}
+
+/// Byte length of this span.
+@inline(always)
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// True iff this span has zero length.
+@inline(always)
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Borrow the underlying byte slice of this span from `data` without allocating.
+@inline(always)
+pub fn Span.slice(s: Span, data: [u8]) -> [u8] from { data } {
+    let n: u64 = data.len()
+    let a: u64 = if s.start <= n { s.start } else { n }
+    let b: u64 = if s.end <= n { s.end } else { n }
+    if b < a { data[a..a] } else { data[a..b] }
+}
+
+/// Copy-friendly lexer, parser, decoder, and writer error diagnostics.
+@derive(Copy, Eq, Show)
+pub enum RtfError {
+    EmptyInput,
+    ExpectedOpenGroup { offset: u64 },
+    ExpectedCloseGroup { offset: u64 },
+    UnbalancedGroups { offset: u64 },
+    GroupDepthExceeded { offset: u64, limit: u64 },
+    InvalidControlWord { offset: u64 },
+    InvalidParameter { offset: u64 },
+    InvalidHexEscape { offset: u64 },
+    InvalidUnicodeEscape { offset: u64, value: i32 },
+    InvalidFontId { offset: u64 },
+    InvalidColorComponent { offset: u64 },
+    InvalidUtf8 { offset: u64 },
+    InvalidRtfHeader { offset: u64 },
+    BufferTooSmall { needed: u64, capacity: u64 },
+}
+
+/// Byte offset associated with an `RtfError` (`0` for `EmptyInput` and `BufferTooSmall`).
+pub fn RtfError.offset(e: RtfError) -> u64 {
+    match e {
+        .EmptyInput => 0u64,
+        .ExpectedOpenGroup { offset } => offset,
+        .ExpectedCloseGroup { offset } => offset,
+        .UnbalancedGroups { offset } => offset,
+        .GroupDepthExceeded { offset, .. } => offset,
+        .InvalidControlWord { offset } => offset,
+        .InvalidParameter { offset } => offset,
+        .InvalidHexEscape { offset } => offset,
+        .InvalidUnicodeEscape { offset, .. } => offset,
+        .InvalidFontId { offset } => offset,
+        .InvalidColorComponent { offset } => offset,
+        .InvalidUtf8 { offset } => offset,
+        .InvalidRtfHeader { offset } => offset,
+        .BufferTooSmall { .. } => 0u64,
+    }
+}
+
+/// Byte-for-byte equality between two slices (zero-allocation).
+@inline
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Byte-for-byte equality between a byte slice and an ASCII/UTF-8 `str`.
+@inline
+pub fn bytes_eq_str(a: [u8], lit: str) -> bool {
+    let b: [u8] = lit
+    bytes_eq(a, b)
+}
+
+/// True iff `b` is an ASCII whitespace byte (` `, `\t`, `\n`, `\r`, `\x0c`).
+@inline(always)
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+/// True iff every byte in `s` is ASCII whitespace.
+@inline
+pub fn is_all_ascii_ws(s: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        if !is_ascii_ws(s[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Trim trailing semicolons (`;`) from a byte span without allocating.
+@inline
+pub fn trim_end_semicolons(data: [u8], sp: Span) -> Span {
+    let n: u64 = data.len()
+    let a: u64 = if sp.start <= n { sp.start } else { n }
+    let b: u64 = if sp.end <= n { sp.end } else { n }
+    while b > a && data[b - 1u64] == 59u8 {
+        b -= 1u64
+    }
+    Span.new(a, b)
+}
+
+/// Convert a byte slice to an owned UTF-8 `str`, failing with `RtfError.InvalidUtf8` if malformed.
+pub fn bytes_to_str(raw: [u8], base_offset: u64) -> str fails { RtfError } {
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { at } => fail RtfError.InvalidUtf8 { offset: base_offset + at },
+    }
+}

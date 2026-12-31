@@ -1,0 +1,436 @@
+/// Comprehensive RTF 1.9.1 parser, codepage, Unicode, header tables, graphic state,
+/// ignorable destinations, plain-text extractor, upstream parity, and writer tests.
+namespace rtf_doc
+
+test "codepages_cp1252_cp1250_cp1251_cp437_cp850_mac" {
+    // CP1252: 0x80 = €, 0x93 = “, 0x94 = ”, 0x97 = —, 0xE9 = é, 0xE7 = ç
+    let d1252: RtfDocument = parse(r"{\rtf1\ansi\ansicpg1252 \'80100 \'93caf\'e9\'94 \'97 pre\'e7o}")?
+    assert d1252.header.ansicpg == .Some(1252u16)
+    assert d1252.to_plain_text() == "\u{20AC}100 \u{201C}caf\u{00E9}\u{201D} \u{2014} pre\u{00E7}o"
+
+    // CP1250 (Central European): 0xA3 = Ł (U+0141), 0xB3 = ł (U+0142), 0xE8 = č (U+010D)
+    let d1250: RtfDocument = parse(r"{\rtf1\ansi\ansicpg1250 \'a3\'b3\'e8}")?
+    assert d1250.to_plain_text() == "\u{0141}\u{0142}\u{010D}"
+
+    // CP1251 (Cyrillic): 0xCF 0xF0 0xE8 0xE2 0xE5 0xF2 = Привет
+    let d1251: RtfDocument = parse(r"{\rtf1\ansi\ansicpg1251 \'cf\'f0\'e8\'e2\'e5\'f2}")?
+    assert d1251.to_plain_text() == "\u{041F}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442}"
+
+    // IBM PC CP437 (\pc): 0x82 = é, 0xE3 = π (U+03C0), 0xDB = █ (U+2588)
+    let d437: RtfDocument = parse(r"{\rtf1\pc \'82\'e3\'db}")?
+    assert d437.header.charset == .Pc
+    assert d437.to_plain_text() == "\u{00E9}\u{03C0}\u{2588}"
+
+    // IBM PC CP850 (\pca): 0x9D = Ø (U+00D8), 0xC6 = ã (U+00E3)
+    let d850: RtfDocument = parse(r"{\rtf1\pca \'9d\'c6}")?
+    assert d850.header.charset == .Pca
+    assert d850.to_plain_text() == "\u{00D8}\u{00E3}"
+
+    // Apple MacRoman (\mac): 0x8E = é, 0xA5 = •, 0xDB = €
+    let dmac: RtfDocument = parse(r"{\rtf1\mac \'8e\'a5\'db}")?
+    assert dmac.header.charset == .Mac
+    assert dmac.to_plain_text() == "\u{00E9}\u{2022}\u{20AC}"
+}
+
+test "unicode_signed16_uc_skip_and_surrogate_pairs" {
+    // \uc1 default: skip 1 fallback char ('?' or \'hh)
+    let d1: RtfDocument = parse(r"{\rtf1\ansi Hello \u9731? world \u21834?}")?
+    assert d1.to_plain_text() == "Hello \u{2603} world \u{554A}"
+
+    // \uc2: skip 2 fallback bytes (\'c2\'52), plus UTF-16 surrogate pair for U+1F47F (👿)
+    let d2: RtfDocument = parse(r"{\rtf1\ansi {\f0 \u-10179\'5f\u-9089\'5f}{\f1 \uc2\u32767\'c2\'52}{\f2 \uc2\u26789\'97\'73}{\f3 \uc0 b\'ea\'eate}}")?
+    assert d2.body.len() == 4u64
+    assert d2.body[0u64].text == "\u{1F47F}"
+    assert d2.body[1u64].text == "\u{7FFF}"
+    assert d2.body[2u64].text == "\u{68A5}"
+    assert d2.body[3u64].text == "b\u{00EA}\u{00EA}te"
+
+    // Unpaired high surrogate followed by plain text emits U+FFFD
+    let d3: RtfDocument = parse(r"{\rtf1\ansi \u-10187?unpaired}")?
+    assert d3.to_plain_text() == "\u{FFFD}unpaired"
+
+    // Lone low surrogate emits U+FFFD
+    let d4: RtfDocument = parse(r"{\rtf1\ansi \u-9089?end}")?
+    assert d4.to_plain_text() == "\u{FFFD}end"
+
+    // \uc0 with positive surrogate code units (TextEdit style)
+    let d5: RtfDocument = parse(r"{\rtf1\ansi \uc0 a\u55357 \u56447 1 \u21834}")?
+    assert d5.to_plain_text() == "a\u{1F47F}1 \u{554A}"
+}
+
+test "header_fonttbl_flat_grouped_multiline_and_nested_falt" {
+    let flat: RtfDocument = parse(r"{\rtf1\ansi\ansicpg1252\deff1{\fonttbl\f0\fswiss\fcharset0 Helvetica;\f1\froman\fcharset0 Times New Roman;\f2\fmodern\fcharset204 Courier New;}ok}")?
+    assert flat.header.version == 1u16
+    assert flat.header.deff == 1u16
+    assert flat.header.font_table.len() == 3u64
+    let .Some(f0) = flat.header.font_by_id(0u16) else { assert false; return }
+    assert f0.family == .Swiss && f0.charset == 0u8 && f0.name == "Helvetica"
+    let .Some(f1) = flat.header.font_by_id(1u16) else { assert false; return }
+    assert f1.family == .Roman && f1.name == "Times New Roman"
+    let .Some(f2) = flat.header.font_by_id(2u16) else { assert false; return }
+    assert f2.family == .Modern && f2.charset == 204u8 && f2.name == "Courier New"
+
+    // Grouped with nested {\*\falt ...} and multiline indentation (like RTF-test.rtf)
+    let grouped: RtfDocument = parse("{\n    \\rtf1\\ansi\n    {\n        \\fonttbl\n        {\\f0\\fnil\\fcharset0 Calibri{\\*\\falt Arial};}\n        {\\f1\\fscript\\fcharset0 Brush Script;}\n    }\n    Body\n}")?
+    assert grouped.header.font_table.len() == 2u64
+    let .Some(g0) = grouped.header.font_by_id(0u16) else { assert false; return }
+    assert g0.family == .Nil && g0.name == "Calibri"
+    let .Some(g1) = grouped.header.font_by_id(1u16) else { assert false; return }
+    assert g1.family == .Script && g1.name == "Brush Script"
+}
+
+test "header_colortbl_auto_and_rgb" {
+    let doc: RtfDocument = parse(r"{\rtf1\ansi{\colortbl;\red0\green0\blue0;\red255\green0\blue0;\red16\green128\blue240;}text}")?
+    assert doc.header.color_table.len() == 4u64
+    let .Some(c0) = doc.header.color_at(0u16) else { assert false; return }
+    assert c0.is_auto
+    let .Some(c1) = doc.header.color_at(1u16) else { assert false; return }
+    assert !c1.is_auto && c1.red == 0u8 && c1.green == 0u8 && c1.blue == 0u8
+    let .Some(c2) = doc.header.color_at(2u16) else { assert false; return }
+    assert c2 == Color.rgb(255u8, 0u8, 0u8)
+    let .Some(c3) = doc.header.color_at(3u16) else { assert false; return }
+    assert c3 == Color.rgb(16u8, 128u8, 240u8)
+
+    // Without leading auto ';'
+    let doc2: RtfDocument = parse(r"{\rtf1\ansi{\colortbl\red10\green20\blue30;\red40\green50\blue60;}x}")?
+    assert doc2.header.color_table.len() == 2u64
+    assert doc2.header.color_at(0u16) == .Some(Color.rgb(10u8, 20u8, 30u8))
+    assert doc2.header.color_at(1u16) == .Some(Color.rgb(40u8, 50u8, 60u8))
+}
+
+test "header_stylesheet_and_info_metadata" {
+    let rtf: str = r"{\rtf1\ansi\ansicpg1252{\fonttbl{\f0\fswiss\fcharset0 Arial;}}{\stylesheet{\s0\ql\f0\fs24 Normal;}{\s1\qc\sb240\sa120\b\fs36 Heading 1;}{\*\cs10\b\i Strong Emphasis;}}{\info{\title Quarterly Report \'97 Q4}{\author Leonardo Alonso}{\subject Architecture Review}{\keywords rtf, blood, parser}{\operator CI Bot}{\creatim\yr2026\mo12\dy31\hr9\min45}{\revtim\yr2026\mo12\dy31\hr10\min15}}\pard\f0\fs24 Hello}"
+    let doc: RtfDocument = parse(rtf)?
+    assert doc.header.stylesheet.len() == 3u64
+
+    let .Some(s0) = doc.header.style_by_id(0u16) else { assert false; return }
+    assert !s0.is_character_style && s0.name == "Normal" && s0.paragraph.alignment == .Left
+
+    let .Some(s1) = doc.header.style_by_id(1u16) else { assert false; return }
+    assert !s1.is_character_style && s1.name == "Heading 1" && s1.painter.bold && s1.painter.font_size == 36u16
+    assert s1.paragraph.alignment == .Center && s1.paragraph.spacing.before == 240i32 && s1.paragraph.spacing.after == 120i32
+
+    let .Some(s10) = doc.header.style_by_id(10u16) else { assert false; return }
+    assert s10.is_character_style && s10.name == "Strong Emphasis" && s10.painter.bold && s10.painter.italic
+
+    assert doc.header.info.title == "Quarterly Report \u{2014} Q4"
+    assert doc.header.info.author == "Leonardo Alonso"
+    assert doc.header.info.subject == "Architecture Review"
+    assert doc.header.info.keywords == "rtf, blood, parser"
+    assert doc.header.info.operator == "CI Bot"
+    assert doc.header.info.creatim == .Some(RtfDateTime { year: 2026u16, month: 12u8, day: 31u8, hour: 9u8, minute: 45u8 })
+    assert doc.header.info.revtim == .Some(RtfDateTime { year: 2026u16, month: 12u8, day: 31u8, hour: 10u8, minute: 15u8 })
+    assert doc.to_plain_text() == "Hello"
+}
+
+test "painter_stack_all_attributes_plain_pard_and_nested_groups" {
+    let rtf: str = r"{\rtf1\ansi\deff0{\fonttbl{\f0\fswiss Arial;}{\f1\fmodern Consolas;}}{\colortbl;\red0\green0\blue0;\red255\green0\blue0;\red255\green255\blue0;}\pard\qc\sb100\sa200\li720\ri360\fi-180\pardeftab720\f0\fs28\cf1\b Bold {\i BoldItalic {\ul\strike\highlight3\f1\fs20\cf2 Deep} BackBI} BackB\b0\super 2\nosupersub H\sub 2\nosupersub O\plain\pard Plain}"
+    let doc: RtfDocument = parse(rtf)?
+    assert doc.body.len() == 10u64
+
+    // Block 0: "Bold "
+    assert doc.body[0u64].text == "Bold "
+    assert doc.body[0u64].painter.bold && !doc.body[0u64].painter.italic
+    assert doc.body[0u64].painter.font_size == 28u16 && doc.body[0u64].painter.color_ref == 1u16
+    assert doc.body[0u64].paragraph.alignment == .Center
+    assert doc.body[0u64].paragraph.spacing.before == 100i32 && doc.body[0u64].paragraph.spacing.after == 200i32
+    assert doc.body[0u64].paragraph.indent.left == 720i32 && doc.body[0u64].paragraph.indent.right == 360i32 && doc.body[0u64].paragraph.indent.first_line == -180i32
+    assert doc.body[0u64].paragraph.tab_width == 720i32
+
+    // Block 1: "BoldItalic "
+    assert doc.body[1u64].text == "BoldItalic "
+    assert doc.body[1u64].painter.bold && doc.body[1u64].painter.italic
+
+    // Block 2: "Deep"
+    assert doc.body[2u64].text == "Deep"
+    assert doc.body[2u64].painter.bold && doc.body[2u64].painter.italic && doc.body[2u64].painter.underline && doc.body[2u64].painter.strike
+    assert doc.body[2u64].painter.highlight_ref == 3u16 && doc.body[2u64].painter.font_ref == 1u16 && doc.body[2u64].painter.font_size == 20u16 && doc.body[2u64].painter.color_ref == 2u16
+
+    // Block 3: " BackBI" (restored after inner group closed)
+    assert doc.body[3u64].text == " BackBI"
+    assert doc.body[3u64].painter == doc.body[1u64].painter
+
+    // Block 4: " BackB" (restored after middle group closed)
+    assert doc.body[4u64].text == " BackB"
+    assert doc.body[4u64].painter == doc.body[0u64].painter
+
+    // Block 5: "2" (superscript, bold turned off)
+    assert doc.body[5u64].text == "2" && doc.body[5u64].painter.superscript && !doc.body[5u64].painter.subscript && !doc.body[5u64].painter.bold
+    // Block 6: "H" (nosupersub)
+    assert doc.body[6u64].text == "H" && !doc.body[6u64].painter.superscript && !doc.body[6u64].painter.subscript
+    // Block 7: "2" (subscript)
+    assert doc.body[7u64].text == "2" && doc.body[7u64].painter.subscript && !doc.body[7u64].painter.superscript
+    // Block 8: "O" (nosupersub)
+    assert doc.body[8u64].text == "O" && !doc.body[8u64].painter.superscript && !doc.body[8u64].painter.subscript
+    // Block 9: "Plain" (\plain + \pard resets painter and paragraph)
+    assert doc.body[9u64].text == "Plain"
+    assert doc.body[9u64].painter == Painter.default()
+    assert doc.body[9u64].paragraph == Paragraph.default()
+}
+
+test "paragraph_alignments_spacing_and_smallcaps" {
+    let rtf: str = r"{\rtf1\ansi\deff0{\fonttbl{\f0\froman Times;}}\fs34{\pard\qc\fs60\scaps Title\par}{\pard\qj\sl-240\slmult1 Body justified\par}{\pard\qr\sl1000 Right\par}{\pard\ql Left\par}}"
+    let doc: RtfDocument = parse(rtf)?
+    assert doc.body.len() == 4u64
+    assert doc.body[0u64].paragraph.alignment == .Center && doc.body[0u64].painter.smallcaps && doc.body[0u64].painter.font_size == 60u16
+    assert doc.body[1u64].paragraph.alignment == .Justify && doc.body[1u64].paragraph.spacing.between_line == .Value { twips: 240i32 } && doc.body[1u64].paragraph.spacing.line_multiplier == 1i32
+    assert doc.body[2u64].paragraph.alignment == .Right && doc.body[2u64].paragraph.spacing.between_line == .Auto
+    assert doc.body[3u64].paragraph.alignment == .Left
+}
+
+test "upstream_scrivener_and_multiline_documents" {
+    let scrivener: str = "{\\rtf1\\ansi\\ansicpg1252\\deff0\n{\\fonttbl{\\f0\\fnil\\fcharset0 TimesNewRomanPSMT;}}\n\\f0\\fs24 The transformation in reverse\\emdash confident expert to tired father.\\par\nHe said, \\ldblquote Hello.\\rdblquote\\par}"
+    let doc: RtfDocument = parse(scrivener)?
+    let txt: str = doc.to_plain_text()
+    assert txt.contains("reverse\u{2014}confident")
+    assert txt.contains("\u{201C}Hello.\u{201D}")
+
+    let multi: str = "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Courier;}{\\f1 ProFontWindows;}}\n{\\colortbl;\\red0\\green0\\blue0;\\red255\\green0\\blue0;\\red255\\green255\\blue0;}\nThis line is font 0\\line\n\\f1 This line is font 1\\line\n\\f0 This line has a \\cf2 red \\cf1 word\\line\n\\highlight3 highlighted \\highlight0 done}"
+    let mdoc: RtfDocument = parse(multi)?
+    assert mdoc.header.font_table.len() == 2u64
+    assert mdoc.header.color_table.len() == 4u64
+    assert mdoc.to_plain_text().contains("This line has a red word\nhighlighted done")
+}
+
+test "escaped_braces_backslashes_and_crlf_in_code_listing" {
+    let rtf: str = "{\\rtf1\\ansi\\f0\\fs24\\cf0 code:\\\nif (a == b) \\{\\\n    run();\\\n\\} else \\{\\\n    return C:\\\\tmp;\\\n\\}}"
+    let doc: RtfDocument = parse(rtf)?
+    assert doc.to_plain_text() == "code:\nif (a == b) {\n    run();\n} else {\n    return C:\\tmp;\n}"
+}
+
+test "leading_trailing_whitespace_and_ignorable_root_group" {
+    let padded: str = "  \t\n{\\rtf1\\ansi Hello} \n "
+    let d1: RtfDocument = parse(padded)?
+    assert d1.to_plain_text() == "Hello"
+
+    let ign: str = r"{\*\expandedcolortbl;;}"
+    let d2: RtfDocument = parse(ign)?
+    assert d2.body.is_empty()
+    assert d2.to_plain_text() == ""
+}
+
+test "utf8_passthrough_and_cb_background_color" {
+    let rtf: str = r"{\rtf1\ansi{\colortbl;\red0\green0\blue0;\red255\green255\blue0;}\cb2 Привет \cb0 мир}"
+    let doc: RtfDocument = parse(rtf)?
+    assert doc.body.len() == 2u64
+    assert doc.body[0u64].painter.highlight_ref == 2u16
+    assert doc.body[1u64].painter.highlight_ref == 0u16
+    assert doc.to_plain_text() == "Привет мир"
+}
+
+test "writer_low_level_builders_and_all_escapes" {
+    let w: RtfWriter = RtfWriter.new()
+    w.open_group()
+    w.control_word_param("rtf", 1i32)
+    w.control_word("ansi")
+    w.control_word_param("ansicpg", 1252i32)
+    w.control_word_param("deff", 0i32)
+    w.write_text("a\\b{c}d\te\nf\u{00A0}g\u{2011}h\u{00AD}i")
+    w.write_line()
+    w.write_text("next")
+    w.close_group()
+    let s: str = w.to_str()?
+    let reparsed: RtfDocument = parse(s)?
+    assert reparsed.to_plain_text() == "a\\b{c}d\te\nf\u{00A0}g\u{2011}h\u{00AD}i\nnext"
+}
+
+test "extract_plain_text_to_slice_buffer_too_small" {
+    let rtf: [u8] = r"{\rtf1\ansi Hello, World!}"
+    let small: [u8; 4] = [0u8; 4]
+    match try extract_plain_text_to_slice(rtf, mut small) {
+        .Ok(_) => assert false,
+        .Err(e) => match e {
+            .BufferTooSmall { needed, capacity } => {
+                assert needed == 13u64
+                assert capacity == 4u64
+            },
+            _ => assert false,
+        },
+    }
+}
+
+test "header_lookups_and_active_codepage_helpers" {
+    let doc: RtfDocument = parse(r"{\rtf1\mac{\fonttbl{\f5\fdecor\fcharset0 Zapfino;}}{\colortbl;\red1\green2\blue3;}x}")?
+    assert doc.header.active_codepage() == .MacRoman
+    assert doc.header.font_by_id(5u16).is_some()
+    assert doc.header.font_by_id(99u16).is_none()
+    assert doc.header.color_at(1u16) == .Some(Color.rgb(1u8, 2u8, 3u8))
+    assert doc.header.color_at(99u16).is_none()
+    assert doc.header.style_by_id(0u16).is_none()
+}
+
+test "painter_stack_and_semantic_equivalence" {
+    let rtf1: str = r"{\rtf1 \b bold \i Bold Italic \i0 Bold again}"
+    let rtf2: str = r"{\rtf1 \b bold {\i Bold Italic }Bold again}"
+    let rtf3: str = r"{\rtf1 \b bold \i Bold Italic \plain\b Bold again}"
+    let d1: RtfDocument = parse(rtf1)?
+    let d2: RtfDocument = parse(rtf2)?
+    let d3: RtfDocument = parse(rtf3)?
+    assert d1.body == d2.body
+    assert d3.body == d2.body
+
+    // Verify \ul and \ulnone
+    let ul_doc: RtfDocument = parse(r"{\rtf1\ansi \ul under\ulnone plain}")?
+    assert ul_doc.body.len() == 2u64
+    assert ul_doc.body[0u64].painter.underline
+    assert !ul_doc.body[1u64].painter.underline
+}
+
+test "ignorable_destinations_skipped_safely" {
+    let rtf: str = r"{\rtf1\ansi{\*\generator Microsoft Word 16;}{\*\themedata 504B0304AABBCC}{\*\colorschememapping 3C3F786D6C}{\*\latentstyles\lsdlockedexcept0}{\pict\pngblip 89504E470D0A1A0A}{\object\objemb {\*\objdata 010203}}{\header Header Text}{\footer Footer Text}{\footnote Footnote Text}{\listtable{\list\listid1}}{\rsidtbl\rsid100\rsid200}Visible Body Only}"
+    let doc: RtfDocument = parse(rtf)?
+    assert doc.to_plain_text() == "Visible Body Only"
+    assert extract_plain_text(rtf)? == "Visible Body Only"
+}
+
+test "special_typography_and_one_pass_plain_text_extractor" {
+    let rtf: str = r"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\froman Times;}}\pard\f0\fs24 Col1\tab Col2\par A\emdash B\endash C \bullet  \ldblquote Hi\rdblquote  \lquote ok\rquote  a\~b\_c\-d\line End}"
+    let doc: RtfDocument = parse(rtf)?
+    let expected: str = "Col1\tCol2\nA\u{2014}B\u{2013}C \u{2022} \u{201C}Hi\u{201D} \u{2018}ok\u{2019} a\u{00A0}b\u{2011}c\u{00AD}d\nEnd"
+    assert doc.to_plain_text() == expected
+    assert extract_plain_text(rtf)? == expected
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let written: u64 = extract_plain_text_into(rtf, mut buf)?
+    assert written == expected.len()
+    assert bytes_to_str(buf.view_of(), 0u64)? == expected
+}
+
+test "rtf_parser_compat_mode_matches_upstream_semantics" {
+    // Matches upstream rtf-parser 0.5.0:
+    // - default font_size == 12 (also after \plain)
+    // - \par does NOT emit '\n', whereas \line and \\\n DO
+    let rtf: str = "{\\rtf1\\ansi\\ansicpg1252{\\fonttbl\\f0\\fswiss Helvetica;}\\f0\\pard Voici du texte en {\\b gras}.\\par\\line Next\\plain End}"
+    let doc: RtfDocument = parse_with_options(rtf, ParseOptions.rtf_parser_compat())?
+    assert doc.to_plain_text() == "Voici du texte en gras.\nNextEnd"
+    assert doc.body[0u64].painter.font_size == 12u16
+    assert doc.body[1u64].painter.bold
+    assert doc.body[2u64].text == ".\nNextEnd"
+    assert doc.body[2u64].painter.font_size == 12u16
+
+    // Upstream google-docs.rtf pattern
+    let gdocs: str = r"{\rtf1\ansi\ansicpg1252\uc0\stshfdbch0\stshfloch0\stshfhich0\stshfbi0\deff0\adeff0{\*\generator Aspose.Words for Java 23.4.0;}{\cf1 Lorem}{\cf1  }{\cf1 ipsum}{\cf1  }{\cf1 odor}{\cf1  }{\cf1 amet}}"
+    let gdoc: RtfDocument = parse_with_options(gdocs, ParseOptions.rtf_parser_compat())?
+    assert gdoc.to_plain_text() == "Lorem ipsum odor amet"
+    assert gdoc.body.len() == 1u64
+}
+
+test "writer_canonical_round_trip_rich_document" {
+    let doc: RtfDocument = RtfDocument.default()
+    doc.header.charset = .Ansi
+    doc.header.ansicpg = .Some(1252u16)
+    doc.header.deff = 0u16
+    doc.header.font_table.push(FontEntry { id: 0u16, family: .Swiss, charset: 0u8, name: "Helvetica" })
+    doc.header.font_table.push(FontEntry { id: 1u16, family: .Modern, charset: 0u8, name: "Courier New" })
+    doc.header.color_table.push(Color.auto())
+    doc.header.color_table.push(Color.rgb(0u8, 0u8, 0u8))
+    doc.header.color_table.push(Color.rgb(30u8, 64u8, 175u8))
+    doc.header.info.title = "Round-Trip Spec"
+    doc.header.info.author = "Blood Libs"
+    doc.header.info.creatim = .Some(RtfDateTime { year: 2026u16, month: 12u8, day: 31u8, hour: 9u8, minute: 45u8 })
+
+    let p0: Painter = Painter.default()
+    p0.font_ref = 0u16
+    p0.font_size = 24u16
+    p0.color_ref = 1u16
+    let para0: Paragraph = Paragraph.default()
+    para0.alignment = .Left
+    para0.spacing.after = 120i32
+    doc.body.push(StyleBlock {
+        painter: p0,
+        paragraph: para0,
+        text: "Path: C:\\docs\\{spec}\tCaf\u{00E9} \u{1F680}\n",
+    })
+
+    let p1: Painter = p0
+    p1.font_ref = 1u16
+    p1.bold = true
+    p1.italic = true
+    p1.underline = true
+    p1.color_ref = 2u16
+    let para1: Paragraph = Paragraph.default()
+    para1.alignment = .Center
+    para1.indent.left = 360i32
+    doc.body.push(StyleBlock {
+        painter: p1,
+        paragraph: para1,
+        text: " Leading space & bold code",
+    })
+
+    let emitted: str = to_rtf(doc)?
+    assert emitted.starts_with(r"{\rtf1\ansi\ansicpg1252\deff0")
+
+    let reparsed: RtfDocument = parse(emitted)?
+    assert reparsed.header == doc.header
+    assert reparsed.body == doc.body
+    assert reparsed.to_plain_text() == "Path: C:\\docs\\{spec}\tCaf\u{00E9} \u{1F680}\n Leading space & bold code"
+
+    // Idempotent second write
+    let emitted2: str = to_rtf(reparsed)?
+    assert emitted2 == emitted
+}
+
+test "error_cases_depth_limit_unbalanced_and_invalid_values" {
+    // Empty input
+    match try parse("   \n\t ") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == .EmptyInput,
+    }
+
+    // Missing opening brace
+    match try parse("not rtf") {
+        .Ok(_) => assert false,
+        .Err(e) => match e { .ExpectedOpenGroup { .. } => {}, _ => assert false },
+    }
+
+    // Unbalanced open group
+    match try parse(r"{\rtf1\ansi {\b unclosed}") {
+        .Ok(_) => assert false,
+        .Err(e) => match e { .UnbalancedGroups { .. } => {}, _ => assert false },
+    }
+
+    // Trailing garbage after root closing brace
+    match try parse(r"{\rtf1\ansi ok}extra") {
+        .Ok(_) => assert false,
+        .Err(e) => match e { .ExpectedCloseGroup { .. } => {}, _ => assert false },
+    }
+
+    // Group nesting depth guard (MAX_GROUP_DEPTH = 64 -> 65 nested '{' fails!)
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 65u64 {
+        deep.push_byte(123u8)
+        i += 1u64
+    }
+    deep.push_str("x")
+    i = 0u64
+    while i < 65u64 {
+        deep.push_byte(125u8)
+        i += 1u64
+    }
+    match try parse_bytes(deep.view_of()) {
+        .Ok(_) => assert false,
+        .Err(e) => match e {
+            .GroupDepthExceeded { limit, .. } => assert limit == MAX_GROUP_DEPTH,
+            _ => assert false,
+        },
+    }
+
+    // Invalid color component > 255
+    match try parse(r"{\rtf1\ansi{\colortbl;\red300\green0\blue0;}x}") {
+        .Ok(_) => assert false,
+        .Err(e) => match e { .InvalidColorComponent { .. } => {}, _ => assert false },
+    }
+
+    // Invalid font id in \fonttbl (negative)
+    match try parse(r"{\rtf1\ansi{\fonttbl\f-1 Helvetica;}x}") {
+        .Ok(_) => assert false,
+        .Err(e) => match e { .InvalidFontId { .. } => {}, _ => assert false },
+    }
+
+    // Invalid unicode parameter out of range
+    match try parse(r"{\rtf1\ansi \u99999?}") {
+        .Ok(_) => assert false,
+        .Err(e) => match e { .InvalidUnicodeEscape { .. } => {}, _ => assert false },
+    }
+}

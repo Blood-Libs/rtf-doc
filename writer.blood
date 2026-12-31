@@ -1,0 +1,424 @@
+/// Canonical Microsoft RTF 1.9.1 writer (`RtfWriter`, `to_rtf`).
+/// Emits valid RTF 1.9.1 documents with automatic escaping of `\`, `{`, `}`, `\par`,
+/// `\tab`, and Unicode `\uN?` (including UTF-16 surrogate pairs for astral scalars)
+/// that round-trip cleanly through both `rtf_doc.parse` and upstream `rtf-parser 0.5.0`.
+namespace rtf_doc
+
+/// Incremental canonical RTF 1.9.1 document writer.
+pub struct RtfWriter {
+    priv buf: std.bytes.Bytes,
+    priv need_space: bool,
+}
+
+/// Create an empty `RtfWriter`.
+pub fn RtfWriter.new() -> RtfWriter {
+    RtfWriter {
+        buf: std.bytes.Bytes.new(),
+        need_space: false,
+    }
+}
+
+/// Create an `RtfWriter` with preallocated output capacity.
+pub fn RtfWriter.with_capacity(cap: u64) -> RtfWriter {
+    RtfWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        need_space: false,
+    }
+}
+
+/// Borrow the written RTF bytes.
+pub fn RtfWriter.as_bytes(w: RtfWriter) -> [u8] from { w } {
+    w.buf.view_of()
+}
+
+/// Return the written RTF document as an owned UTF-8 `str`.
+pub fn RtfWriter.to_str(w: RtfWriter) -> str fails { RtfError } {
+    w.buf.to_str() catch {
+        std.Malformed { at } => fail RtfError.InvalidUtf8 { offset: at },
+    }
+}
+
+/// Emit `{` to open a new RTF group.
+pub fn RtfWriter.open_group(mut w: RtfWriter) {
+    w.buf.push_byte(123u8)
+    w.need_space = false
+}
+
+/// Emit `}` to close the current RTF group.
+pub fn RtfWriter.close_group(mut w: RtfWriter) {
+    w.buf.push_byte(125u8)
+    w.need_space = false
+}
+
+/// Emit a parameterless control word `\name`.
+pub fn RtfWriter.control_word(mut w: RtfWriter, name: str) {
+    w.buf.push_byte(92u8)
+    w.buf.push_str(name)
+    w.need_space = true
+}
+
+/// Emit a control word `\name<param>` with a signed integer parameter.
+pub fn RtfWriter.control_word_param(mut w: RtfWriter, name: str, param: i32) {
+    w.buf.push_byte(92u8)
+    w.buf.push_str(name)
+    w.buf.push_i64(param.to_i64())
+    w.need_space = true
+}
+
+/// Emit a paragraph break `\par`.
+pub fn RtfWriter.write_par(mut w: RtfWriter) {
+    w.control_word("par")
+}
+
+/// Emit an inline line break `\line`.
+pub fn RtfWriter.write_line(mut w: RtfWriter) {
+    w.control_word("line")
+}
+
+/// Emit a horizontal tab `\tab`.
+pub fn RtfWriter.write_tab(mut w: RtfWriter) {
+    w.control_word("tab")
+}
+
+priv fn RtfWriter.write_unicode_unit(mut w: RtfWriter, unit: u16) {
+    let signed: i32 = if unit >= 32768u16 {
+        unit.to_i32() - 65536i32
+    } else {
+        unit.to_i32()
+    }
+    w.buf.push_str("\\u")
+    w.buf.push_i64(signed.to_i64())
+    w.buf.push_byte(63u8) // '?' fallback char (matches default \uc1)
+    w.need_space = false
+}
+
+/// Emit plain UTF-8 text with automatic RTF escaping:
+/// - `\` -> `\\`, `{` -> `\{`, `}` -> `\}`
+/// - `\n` -> `\par`, `\t` -> `\tab`
+/// - `\r` ignored (normalized with `\n`)
+/// - Non-ASCII Unicode scalars -> `\uN?` (and surrogate pairs for scalars `> U+FFFF`).
+/// Inserts a control-word delimiter space before literal text when required.
+pub fn RtfWriter.write_text(mut w: RtfWriter, text: str) {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b < 128u8 {
+            if b == 92u8 {
+                w.buf.push_str("\\\\")
+                w.need_space = false
+            } else if b == 123u8 {
+                w.buf.push_str("\\{")
+                w.need_space = false
+            } else if b == 125u8 {
+                w.buf.push_str("\\}")
+                w.need_space = false
+            } else if b == 10u8 {
+                w.control_word("par")
+            } else if b == 13u8 {
+                // Skip bare CR
+            } else if b == 9u8 {
+                w.control_word("tab")
+            } else {
+                if w.need_space {
+                    w.buf.push_byte(32u8)
+                    w.need_space = false
+                }
+                w.buf.push_byte(b)
+            }
+            i += 1u64
+        } else {
+            // Decode UTF-8 scalar directly from `text` at offset `i`.
+            let dec: std.text.Decoded = std.text.decode_char(text, i)
+            let cp: u32 = dec.c
+            if cp == 0x00A0u32 {
+                w.buf.push_str("\\~")
+                w.need_space = false
+            } else if cp == 0x2011u32 {
+                w.buf.push_str("\\_")
+                w.need_space = false
+            } else if cp == 0x00ADu32 {
+                w.buf.push_str("\\-")
+                w.need_space = false
+            } else if cp <= 0xFFFFu32 {
+                w.write_unicode_unit(cp.to_u16())
+            } else {
+                let adj: u32 = cp - 0x10000u32
+                let hi: u16 = (0xD800u32 + (adj >> 10u32)).to_u16()
+                let lo: u16 = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+                w.write_unicode_unit(hi)
+                w.write_unicode_unit(lo)
+            }
+            i += dec.len
+        }
+    }
+}
+
+priv fn RtfWriter.write_raw_escaped(mut w: RtfWriter, text: str) {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b < 128u8 {
+            if b == 92u8 {
+                w.buf.push_str("\\\\")
+                w.need_space = false
+            } else if b == 123u8 {
+                w.buf.push_str("\\{")
+                w.need_space = false
+            } else if b == 125u8 {
+                w.buf.push_str("\\}")
+                w.need_space = false
+            } else {
+                if w.need_space {
+                    w.buf.push_byte(32u8)
+                    w.need_space = false
+                }
+                w.buf.push_byte(b)
+            }
+            i += 1u64
+        } else {
+            let dec: std.text.Decoded = std.text.decode_char(text, i)
+            let cp: u32 = dec.c
+            if cp <= 0xFFFFu32 {
+                w.write_unicode_unit(cp.to_u16())
+            } else {
+                let adj: u32 = cp - 0x10000u32
+                let hi: u16 = (0xD800u32 + (adj >> 10u32)).to_u16()
+                let lo: u16 = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+                w.write_unicode_unit(hi)
+                w.write_unicode_unit(lo)
+            }
+            i += dec.len
+        }
+    }
+}
+
+priv fn RtfWriter.write_painter(mut w: RtfWriter, p: Painter) {
+    w.control_word("plain")
+    w.control_word_param("f", p.font_ref.to_i32())
+    w.control_word_param("fs", p.font_size.to_i32())
+    if p.color_ref != 0u16 {
+        w.control_word_param("cf", p.color_ref.to_i32())
+    }
+    if p.highlight_ref != 0u16 {
+        w.control_word_param("highlight", p.highlight_ref.to_i32())
+    }
+    if p.bold { w.control_word("b") }
+    if p.italic { w.control_word("i") }
+    if p.underline { w.control_word("ul") }
+    if p.strike { w.control_word("strike") }
+    if p.superscript { w.control_word("super") }
+    if p.subscript { w.control_word("sub") }
+    if p.smallcaps { w.control_word("scaps") }
+}
+
+priv fn RtfWriter.write_paragraph(mut w: RtfWriter, para: Paragraph) {
+    w.control_word("pard")
+    if para.style_ref != 0u16 {
+        w.control_word_param("s", para.style_ref.to_i32())
+    }
+    match para.alignment {
+        .Left => w.control_word("ql"),
+        .Right => w.control_word("qr"),
+        .Center => w.control_word("qc"),
+        .Justify => w.control_word("qj"),
+    }
+    if para.spacing.before != 0i32 {
+        w.control_word_param("sb", para.spacing.before)
+    }
+    if para.spacing.after != 0i32 {
+        w.control_word_param("sa", para.spacing.after)
+    }
+    match para.spacing.between_line {
+        .Value { twips } => w.control_word_param("sl", twips),
+        _ => {},
+    }
+    if para.spacing.line_multiplier != 0i32 {
+        w.control_word_param("slmult", para.spacing.line_multiplier)
+    }
+    if para.indent.left != 0i32 {
+        w.control_word_param("li", para.indent.left)
+    }
+    if para.indent.right != 0i32 {
+        w.control_word_param("ri", para.indent.right)
+    }
+    if para.indent.first_line != 0i32 {
+        w.control_word_param("fi", para.indent.first_line)
+    }
+    if para.tab_width != 0i32 {
+        w.control_word_param("pardeftab", para.tab_width)
+    }
+}
+
+priv fn RtfWriter.write_datetime(mut w: RtfWriter, tag: str, dt: RtfDateTime) {
+    w.open_group()
+    w.control_word(tag)
+    w.control_word_param("yr", dt.year.to_i32())
+    w.control_word_param("mo", dt.month.to_i32())
+    w.control_word_param("dy", dt.day.to_i32())
+    w.control_word_param("hr", dt.hour.to_i32())
+    w.control_word_param("min", dt.minute.to_i32())
+    w.close_group()
+}
+
+/// Write a complete canonical RTF 1.9.1 document.
+pub fn RtfWriter.write_document(mut w: RtfWriter, doc: RtfDocument) {
+    w.open_group()
+    w.control_word_param("rtf", doc.header.version.to_i32())
+    match doc.header.charset {
+        .Ansi => w.control_word("ansi"),
+        .Mac => w.control_word("mac"),
+        .Pc => w.control_word("pc"),
+        .Pca => w.control_word("pca"),
+    }
+    match doc.header.ansicpg {
+        .Some(cpg) => w.control_word_param("ansicpg", cpg.to_i32()),
+        .None => {},
+    }
+    w.control_word_param("deff", doc.header.deff.to_i32())
+
+    // \fonttbl
+    if !doc.header.font_table.is_empty() {
+        w.open_group()
+        w.control_word("fonttbl")
+        let i: u64 = 0u64
+        let n: u64 = doc.header.font_table.len()
+        while i < n {
+            let .Some(f) = doc.header.font_table.get_view(i) else { break }
+            w.open_group()
+            w.control_word_param("f", f.id.to_i32())
+            w.control_word(f.family.as_rtf_word())
+            w.control_word_param("fcharset", f.charset.to_i32())
+            w.write_raw_escaped(f.name)
+            w.buf.push_byte(59u8)
+            w.need_space = false
+            w.close_group()
+            i += 1u64
+        }
+        w.close_group()
+    }
+
+    // \colortbl
+    if !doc.header.color_table.is_empty() {
+        w.open_group()
+        w.control_word("colortbl")
+        let i: u64 = 0u64
+        let n: u64 = doc.header.color_table.len()
+        while i < n {
+            let c: Color = doc.header.color_table[i]
+            if !c.is_auto {
+                w.control_word_param("red", c.red.to_i32())
+                w.control_word_param("green", c.green.to_i32())
+                w.control_word_param("blue", c.blue.to_i32())
+            }
+            w.buf.push_byte(59u8)
+            w.need_space = false
+            i += 1u64
+        }
+        w.close_group()
+    }
+
+    // \stylesheet
+    if !doc.header.stylesheet.is_empty() {
+        w.open_group()
+        w.control_word("stylesheet")
+        let i: u64 = 0u64
+        let n: u64 = doc.header.stylesheet.len()
+        while i < n {
+            let .Some(st) = doc.header.stylesheet.get_view(i) else { break }
+            w.open_group()
+            if st.is_character_style {
+                w.buf.push_str("\\*")
+                w.control_word_param("cs", st.id.to_i32())
+            } else {
+                w.control_word_param("s", st.id.to_i32())
+            }
+            w.write_paragraph(st.paragraph)
+            w.write_painter(st.painter)
+            w.write_raw_escaped(st.name)
+            w.buf.push_byte(59u8)
+            w.need_space = false
+            w.close_group()
+            i += 1u64
+        }
+        w.close_group()
+    }
+
+    // \info (emitted only when non-empty)
+    if !doc.header.info.is_empty() {
+        w.open_group()
+        w.control_word("info")
+        if !doc.header.info.title.is_empty() {
+            w.open_group()
+            w.control_word("title")
+            w.write_raw_escaped(doc.header.info.title)
+            w.close_group()
+        }
+        if !doc.header.info.author.is_empty() {
+            w.open_group()
+            w.control_word("author")
+            w.write_raw_escaped(doc.header.info.author)
+            w.close_group()
+        }
+        if !doc.header.info.subject.is_empty() {
+            w.open_group()
+            w.control_word("subject")
+            w.write_raw_escaped(doc.header.info.subject)
+            w.close_group()
+        }
+        if !doc.header.info.keywords.is_empty() {
+            w.open_group()
+            w.control_word("keywords")
+            w.write_raw_escaped(doc.header.info.keywords)
+            w.close_group()
+        }
+        if !doc.header.info.operator.is_empty() {
+            w.open_group()
+            w.control_word("operator")
+            w.write_raw_escaped(doc.header.info.operator)
+            w.close_group()
+        }
+        match doc.header.info.creatim {
+            .Some(dt) => w.write_datetime("creatim", dt),
+            .None => {},
+        }
+        match doc.header.info.revtim {
+            .Some(dt) => w.write_datetime("revtim", dt),
+            .None => {},
+        }
+        w.close_group()
+    }
+
+    // Body style blocks
+    let prev_para: Paragraph = Paragraph.default()
+    let prev_painter: Painter = Painter.default()
+    let has_prev: bool = false
+    let bi: u64 = 0u64
+    let bn: u64 = doc.body.len()
+    while bi < bn {
+        let .Some(blk) = doc.body.get_view(bi) else { break }
+        if !has_prev || blk.paragraph != prev_para {
+            w.write_paragraph(blk.paragraph)
+            prev_para = blk.paragraph
+        }
+        if !has_prev || blk.painter != prev_painter {
+            w.write_painter(blk.painter)
+            prev_painter = blk.painter
+        }
+        has_prev = true
+        w.write_text(blk.text)
+        bi += 1u64
+    }
+
+    w.close_group()
+}
+
+/// Serialize an `RtfDocument` into a canonical RTF 1.9.1 string.
+pub fn to_rtf(doc: RtfDocument) -> str fails { RtfError } {
+    let w: RtfWriter = RtfWriter.with_capacity(256u64 + doc.plain_text_len())
+    w.write_document(doc)
+    w.to_str()?
+}

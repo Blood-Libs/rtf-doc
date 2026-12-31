@@ -1,0 +1,11 @@
+/// Pure Blood Microsoft Rich Text Format (RTF 1.9.1) zero-allocation streaming lexer,
+/// structured header & document parser, codepage/Unicode decoder, 1-pass plain-text
+/// extractor, and canonical RTF writer.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "rtf_doc"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
