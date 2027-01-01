@@ -1,8 +1,18 @@
 # `rtf_doc` — Pure Blood Microsoft RTF 1.9.1 Lexer, Parser, Plain-Text Extractor & Writer
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/rtf-doc@v0.1.0 --name rtf_doc` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/rtf-doc/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/rtf-doc/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/rtf-doc@v0.1.0 --name rtf_doc`
+> **Docs & Benchmarks:** [blood-libs.github.io/rtf-doc/](https://blood-libs.github.io/rtf-doc/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Parsers, Queries & Languages
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.508 ms | 1.260 ms | **Blood 2.48× faster** |
+| WASM32 `Oz` gz | 14.0 KiB | 28.0 KiB | -50% |
+| Native ELF / RSS | 175.3 KiB / 2124 KiB | 344.9 KiB / 2384 KiB | -49% ELF |
+| LLVM Tests | 33/33 passed (0.76s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-allocation streaming and full structured document toolkit for
 **Microsoft Rich Text Format (RTF) v1.9.1** in pure **Blood `v0.0.26`**, featuring
