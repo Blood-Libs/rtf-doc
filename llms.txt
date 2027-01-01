@@ -1,0 +1,28 @@
+# rtf-doc (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Microsoft RTF v1.9.1 lexer, parser & writer: SIMD nibble tokenizer, CP1252/1250/1251/437/850/MacRoman + UTF-16 surrogates, fonttbl/colortbl/stylesheet/info & RtfDocStream
+
+- Version: v0.1.0
+- Package name: rtf_doc
+- Install: `blood pkg add github:Blood-Libs/rtf-doc@v0.1.0 --name rtf_doc`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/rtf-doc
+- Docs: https://blood-libs.github.io/rtf-doc/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.508 ms vs Rust 1.260 ms (2.48x Rust/Blood)
+- WASM32: Blood 0.756 ms vs Rust 1.995 ms
+- Native ELF: Blood 175.3 KiB vs Rust 344.9 KiB (-49%)
+- Peak RSS: Blood 2124 KiB vs Rust 2384 KiB (-11%)
+
+## Modules (7 source files, 5364 LOC, 27 pub fn)
+- `codepage.blood` (253 LOC, 6 pub fn, 2 pub types)
+- `error.blood` (151 LOC, 6 pub fn, 6 pub types)
+- `header.blood` (693 LOC, 5 pub fn, 0 pub types)
+- `lexer.blood` (743 LOC, 3 pub fn, 3 pub types)
+- `parser.blood` (1531 LOC, 6 pub fn, 2 pub types)
+- `types.blood` (506 LOC, 0 pub fn, 17 pub types)
+- `writer.blood` (424 LOC, 1 pub fn, 1 pub types)
